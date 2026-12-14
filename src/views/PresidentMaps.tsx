@@ -7,8 +7,7 @@ import {
   Route, 
   ChevronLeft, 
   ChevronRight,
-  Plus, 
-  Minus, 
+  Plus,
   Menu, 
   X, 
   Eye, 
@@ -38,54 +37,28 @@ import {
   Edit3,
   AlertTriangle,
   Search,
-  SlidersHorizontal
+  SlidersHorizontal,
 } from 'lucide-react';
 import { decimalToDMS } from '../utils/coords';
 import brandLogo from '../assets/images/batalhao_ambiental_logo_1779854041969.png';
-import { parseUploadedFile, SicarProperty, getPreloadedAcreBase } from '../utils/sicarEngine';
+import { parseUploadedFile, SicarProperty, getPreloadedAcreBase, isDemonstrativeLayerName, displayLayerName } from '../utils/sicarEngine';
 import { getStoredLayers, getCustomOwners, saveCustomOwner, importCustomOwnersCsv } from '../utils/sicarStorage';
+import type { ImportedMap, KmlData, SavedPoint, SavedDistance, SavedArea, BaseMapType } from '../utils/mapTypes';
+import { TILE_SIZE, latLngToWorldPixel, worldPixelToLatLng, tileUrlForType } from '../utils/mapTiles';
+import { dbSaveTile, dbGetTile, dbTrimTileCache, dbSaveMap, dbGetMaps, dbDeleteMap, dbSaveKml, dbGetKmls, dbDeleteKml, dbSaveCompactLayer, dbGetCompactLayer, dbDeleteCompactLayer, dbSaveCarAttrTable, dbGetCarAttrTables, dbDeleteCarAttrTable } from '../utils/mapsDb';
+import type { CarAttrTableRecord } from '../utils/mapsDb';
+import {
+  parseShapefileZip, parseCarCsv, mergeCsvIntoLayer, compactFromRings,
+  CompactLayerRuntime, attrRowAt, attrDisplay, buildAttrDescription,
+  CsvWithoutCodError, ImportCancelledError, parseAttrNumber, QUANT,
+} from '../utils/carLayer';
+import type { CarAttrRow, CompactLayerData } from '../utils/carLayer';
 
-// --- DATABASE PERSISTENCE SYSTEM (IndexedDB) ---
-const DB_NAME = 'PresidentMapsDB_v2';
-const DB_VERSION = 2;
+export type { ImportedMap, KmlData } from '../utils/mapTypes';
 
-export interface ImportedMap {
-  id: string;
-  name: string;
-  dataUrl: string; // High-res image rendered from PDF page 1
-  width: number;
-  height: number;
-  topLeft: { lat: number; lng: number };
-  bottomRight: { lat: number; lng: number };
-  opacity?: number;
-}
-
-export interface KmlData {
-  id: string;
-  name: string;
-  visible: boolean;
-  color?: string;
-  thickness?: 'grossa' | 'media' | 'fina';
-  format?: 'kml' | 'gpkg' | 'zip' | 'geojson' | 'gpx';
-  features: Array<{
-    type: 'Point' | 'LineString' | 'Polygon' | 'MultiPolygon';
-    name: string;
-    description?: string;
-    coordinates: Array<{ lat: number; lng: number }>;
-    rings?: Array<Array<{ lat: number; lng: number }>>;
-    bbox?: [number, number, number, number];
-    properties?: Record<string, any>;
-    numCar?: string;
-    municipio?: string;
-    areaHa?: string;
-    proprietario?: string;
-    situacao?: string;
-    moduloFiscal?: string;
-    tipoImovel?: string;
-    dataCadastro?: string;
-    dataAtualizacao?: string;
-  }>;
-}
+// Tipos (ImportedMap/KmlData/...) em ../utils/mapTypes; camada IndexedDB
+// (PresidentMapsDB_v2: mapas/kmlLayers/tiles_cache) em ../utils/mapsDb;
+// matemática de tiles em ../utils/mapTiles.
 
 // Extract ring coordinates from GeoJSON Polygon / MultiPolygon
 function extractRingsFromGeometry(geom: any): Array<Array<{ lat: number; lng: number }>> {
@@ -157,9 +130,16 @@ function convertSicarPropertiesToFeatures(properties: SicarProperty[]): KmlData[
         ? prop.codImovel
         : undefined;
 
-    const featName = resolvedCar || `Imóvel Rural #${idx + 1}`;
+    const isDemonstrative = prop.demonstrativo === true
+      || typeof prop.properties?.demonstrativo === 'string';
+    const featName = isDemonstrative
+      ? `[DEMONSTRATIVO — NÃO OFICIAL] ${resolvedCar || `Imóvel Rural #${idx + 1}`}`
+      : (resolvedCar || `Imóvel Rural #${idx + 1}`);
 
     const descLines: string[] = [];
+    if (isDemonstrative) {
+      descLines.push('<div><b>⚠️ DEMONSTRATIVO — NÃO OFICIAL:</b> dado sintético de exemplo, não usar para fiscalização.</div>');
+    }
     if (resolvedCar) {
       descLines.push(`<div><b>Nº CAR:</b> ${resolvedCar}</div>`);
     }
@@ -220,185 +200,29 @@ function convertSicarPropertiesToFeatures(properties: SicarProperty[]): KmlData[
   return features;
 }
 
-let cachedDbConnection: IDBDatabase | null = null;
-
-function initDB(): Promise<IDBDatabase> {
-  if (cachedDbConnection) {
-    return Promise.resolve(cachedDbConnection);
-  }
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = (event) => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains('mapas')) {
-        db.createObjectStore('mapas', { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains('kmlLayers')) {
-        db.createObjectStore('kmlLayers', { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains('tiles_cache')) {
-        db.createObjectStore('tiles_cache', { keyPath: 'url' });
-      }
-    };
-    request.onsuccess = () => {
-      cachedDbConnection = request.result;
-      resolve(request.result);
-    };
-    request.onerror = () => reject(request.error);
-  });
+// Atributos essenciais de uma feição SICAR (GPKG/GeoJSON) para a camada
+// compacta — sem carregar o objeto `properties` completo.
+function sicarPropertyToAttrRow(prop: SicarProperty): CarAttrRow {
+  const clean = (v?: string) =>
+    v && !v.includes('não disponível') ? v : undefined;
+  return {
+    codImovel: clean(prop.codImovel) || clean(prop.numCar),
+    municipio: clean(prop.municipio),
+    areaHa: parseAttrNumber(clean(prop.areaHa)?.replace(/\s*ha$/i, '')),
+    moduloFiscal: parseAttrNumber(prop.moduloFiscal?.replace(/\s*MF$/i, '')),
+    situacao: clean(prop.situacao),
+    condicao: prop.condicao,
+    tipo: prop.tipoImovel,
+    proprietario: clean(prop.proprietario),
+    dataCadastro: clean(prop.dataCadastro),
+    dataAtualizacao: clean(prop.dataAtualizacao),
+    reservaLegalHa: parseAttrNumber(clean(prop.reservaLegalHa)?.replace(/\s*ha$/i, '')),
+    appHa: parseAttrNumber(clean(prop.appHa)?.replace(/\s*ha$/i, '')),
+  };
 }
 
-function dbSaveTile(url: string, data: Blob | string): Promise<void> {
-  return initDB().then(db => {
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('tiles_cache', 'readwrite');
-      tx.objectStore('tiles_cache').put({ url, dataUrl: data, createdAt: Date.now() });
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  });
-}
-
-function dbGetTile(url: string): Promise<Blob | string | null> {
-  return initDB().then(db => {
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('tiles_cache', 'readonly');
-      const req = tx.objectStore('tiles_cache').get(url);
-      req.onsuccess = () => {
-        if (req.result) {
-          resolve(req.result.dataUrl);
-        } else {
-          resolve(null);
-        }
-      };
-      req.onerror = () => reject(req.error);
-    });
-  });
-}
-
-function dbCleanupOldTiles(): Promise<void> {
-  return initDB().then(db => {
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction('tiles_cache', 'readwrite');
-        const store = tx.objectStore('tiles_cache');
-        // Keep visited map areas cached for 60 days for reliable offline field operations
-        const sixtyDaysAgo = Date.now() - 60 * 24 * 60 * 60 * 1000;
-        const req = store.openCursor();
-        let deletedCount = 0;
-        req.onsuccess = (event: any) => {
-          const cursor = event.target.result;
-          if (cursor) {
-            const value = cursor.value;
-            if (value.createdAt && value.createdAt < sixtyDaysAgo) {
-              cursor.delete();
-              deletedCount++;
-            }
-            cursor.continue();
-          } else {
-            if (deletedCount > 0) {
-              console.log(`[System] Limpeza de cache: ${deletedCount} tiles antigas removidas.`);
-            }
-            resolve();
-          }
-        };
-        req.onerror = () => resolve();
-      } catch (e) {
-        resolve();
-      }
-    });
-  });
-}
-
-function dbSaveMap(map: ImportedMap): Promise<void> {
-  return initDB().then(db => {
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('mapas', 'readwrite');
-      tx.objectStore('mapas').put(map);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  });
-}
-
-function dbGetMaps(): Promise<ImportedMap[]> {
-  return initDB().then(db => {
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('mapas', 'readonly');
-      const req = tx.objectStore('mapas').getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => reject(req.error);
-    });
-  });
-}
-
-function dbDeleteMap(id: string): Promise<void> {
-  return initDB().then(db => {
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('mapas', 'readwrite');
-      tx.objectStore('mapas').delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  });
-}
-
-function dbSaveKml(kml: KmlData): Promise<void> {
-  return initDB().then(db => {
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('kmlLayers', 'readwrite');
-      tx.objectStore('kmlLayers').put(kml);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  });
-}
-
-function dbGetKmls(): Promise<KmlData[]> {
-  return initDB().then(db => {
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('kmlLayers', 'readonly');
-      const req = tx.objectStore('kmlLayers').getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => reject(req.error);
-    });
-  });
-}
-
-function dbDeleteKml(id: string): Promise<void> {
-  return initDB().then(db => {
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('kmlLayers', 'readwrite');
-      tx.objectStore('kmlLayers').delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  });
-}
-
-// --- WEB MERCATOR PROJECTION MATH ---
-const TILE_SIZE = 256;
-
-function latLngToWorldPixel(lat: number, lng: number, zoom: number) {
-  const numTiles = Math.pow(2, zoom);
-  const x = ((lng + 180) / 360) * TILE_SIZE * numTiles;
-  
-  const latRad = (lat * Math.PI) / 180;
-  const y = (1 - (Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI)) / 2 * TILE_SIZE * numTiles;
-  
-  return { x, y };
-}
-
-function worldPixelToLatLng(x: number, y: number, zoom: number) {
-  const numTiles = Math.pow(2, zoom);
-  const lng = (x / (TILE_SIZE * numTiles)) * 360 - 180;
-  
-  const yNorm = 0.5 - (y / (TILE_SIZE * numTiles));
-  const latRad = Math.atan(Math.sinh(yNorm * 2 * Math.PI));
-  const lat = (latRad * 180) / Math.PI;
-  
-  return { lat, lng };
-}
+const layerFeatureCount = (layer: KmlData): number =>
+  layer.compact ? layer.compact.featureCount : layer.features.length;
 
 // --- HAVERSINE GEODETIC DISTANCE MATH ---
 function calculateHaversineDistance(pt1: { lat: number; lng: number }, pt2: { lat: number; lng: number }): number {
@@ -529,7 +353,9 @@ const ACRE_MUNICIPIOS_GEO = [
   { name: "Rodrigues Alves", lat: -7.74, lng: -72.65 }
 ];
 
-// Load PDF.js dynamically with local offline vendor fallback to render GeoPDF files off-grid
+// Load PDF.js from the local vendor bundle only (precached for offline
+// use). No CDN fallback: if the local file fails, GeoPDF import reports a
+// clear error instead of silently depending on the network.
 const loadPdfJs = (): Promise<any> => {
   return new Promise((resolve, reject) => {
     if ((window as any).pdfjsLib) {
@@ -537,27 +363,18 @@ const loadPdfJs = (): Promise<any> => {
       return;
     }
     const script = document.createElement('script');
-    // Use local bundled vendor script for 100% offline execution without internet
     script.src = '/vendor/pdfjs/pdf.min.js';
     script.async = true;
     script.onload = () => {
       const pdfjsLib = (window as any).pdfjsLib;
+      if (!pdfjsLib) {
+        reject(new Error('O leitor de PDF local (PDF.js) não carregou. Feche e reabra o aplicativo com internet uma vez para completar a instalação e tente de novo.'));
+        return;
+      }
       pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.js';
       resolve(pdfjsLib);
     };
-    script.onerror = () => {
-      // Fallback to CDN if local fails
-      const fallbackScript = document.createElement('script');
-      fallbackScript.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
-      fallbackScript.async = true;
-      fallbackScript.onload = () => {
-        const pdfjsLib = (window as any).pdfjsLib;
-        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-        resolve(pdfjsLib);
-      };
-      fallbackScript.onerror = () => reject(new Error("Erro ao carregar o visualizador de PDF (PDF.js)"));
-      document.head.appendChild(fallbackScript);
-    };
+    script.onerror = () => reject(new Error('O leitor de PDF local (PDF.js) não carregou. Feche e reabra o aplicativo com internet uma vez para completar a instalação e tente de novo.'));
     document.head.appendChild(script);
   });
 };
@@ -582,40 +399,11 @@ function isPointInPolygon(p: { x: number; y: number }, vs: Array<{ x: number; y:
   return inside;
 }
 
-interface SavedPoint {
-  id: string;
-  name: string;
-  lat: number;
-  lng: number;
-  createdAt: number;
-  isTrack?: boolean;
-  points?: Array<{ lat: number; lng: number; time?: number; accuracy?: number }>;
-  distance?: number;
-  duration?: number;
-}
-
-interface SavedDistance {
-  id: string;
-  name: string;
-  points: Array<{ lat: number; lng: number }>;
-  distance: number;
-  createdAt: number;
-}
-
-interface SavedArea {
-  id: string;
-  name: string;
-  points: Array<{ lat: number; lng: number }>;
-  area: number; // in hectares
-  createdAt: number;
-}
-
 interface PresidentMapsProps {
   onBack: () => void;
 }
 
 type TabType = 'camadas' | 'ferramentas' | 'pontos' | 'trajetos';
-type BaseMapType = 'satellite' | 'hybrid' | 'osm' | 'none';
 
 const convertImageToDataURL = (img: HTMLImageElement): string | null => {
   try {
@@ -638,7 +426,6 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [deviceHeading, setDeviceHeading] = useState<number>(0);
   const [smoothHeading, setSmoothHeading] = useState<number>(0);
-  const [showTargetReticle, setShowTargetReticle] = useState<boolean>(true);
   const prevHeading = useRef<number>(0);
 
   // Smooth continuous heading to avoid 359 -> 0 degree spinning/jitter
@@ -711,6 +498,14 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   const [isProcessingVectorFile, setIsProcessingVectorFile] = useState(false);
   const [vectorUploadStatus, setVectorUploadStatus] = useState<string | null>(null);
+  const [vectorUploadProgress, setVectorUploadProgress] = useState<number | null>(null);
+  const vectorImportAbortRef = useRef<AbortController | null>(null);
+  // Camadas compactas grandes: dados + índice espacial fora do estado
+  // React (typed arrays); o contador força redesenho quando carregam.
+  const compactRuntimesRef = useRef<Map<string, CompactLayerRuntime>>(new Map());
+  const [compactLayersVersion, setCompactLayersVersion] = useState(0);
+  // Tabelas CSV CAR guardadas (sem geometria) para associar por cod_imovel.
+  const [carAttrTables, setCarAttrTables] = useState<CarAttrTableRecord[]>([]);
 
   const [selectedSavedPoint, setSelectedSavedPoint] = useState<SavedPoint | null>(null);
   const [selectedDistance, setSelectedDistance] = useState<SavedDistance | null>(null);
@@ -815,7 +610,6 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   const [expandedPointMenuId, setExpandedPointMenuId] = useState<string | null>(null);
 
   // Collapsible Submenu Dropdowns states
-  const [isInternetBaseOpen, setIsInternetBaseOpen] = useState(false);
   const [isGeoMapsOpen, setIsGeoMapsOpen] = useState(false);
   const [isVectorLayersOpen, setIsVectorLayersOpen] = useState(false);
 
@@ -862,10 +656,10 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     }));
   };
 
-  const [baseMap, setBaseMap] = useState<BaseMapType>(() => {
-    const saved = localStorage.getItem('president_base_map');
-    return (saved as BaseMapType) || 'satellite';
-  });
+  // Mapa-base fixo: abre direto no Google Satélite, sem seletor.
+  // (Tiles antigos de outros provedores no cache ainda são lidos como
+  // reserva offline — ver fallback de tiles no desenho do canvas.)
+  const baseMap: BaseMapType = 'satellite';
 
   // Helper: Resolve owner name from feature itself, custom owners storage, or cross-referencing other active layers
   const resolveFeatureOwner = (feat: NonNullable<typeof selectedFeature> | null): string | undefined => {
@@ -886,6 +680,17 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
     // Cross-reference any other loaded layer that might have this CAR code with owner
     for (const layer of kmlLayers) {
+      if (layer.compact) {
+        const runtime = compactRuntimesRef.current.get(layer.id);
+        if (runtime) {
+          const idx = runtime.findByCod(carKey);
+          if (idx >= 0) {
+            const owner = runtime.data.attrs.proprietario[idx];
+            if (owner) return owner;
+          }
+        }
+        continue;
+      }
       for (const f of layer.features) {
         const otherCar = f.numCar || f.name;
         if (otherCar && (otherCar === carKey || otherCar.replace(/[^A-Za-z0-9]/g, '') === cleanKey)) {
@@ -900,8 +705,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   // GPS real-world parameters
   const [gpsCoords, setGpsCoords] = useState<{ lat: number, lng: number, accuracy: number } | null>(null);
-  const [simulatedGps, setSimulatedGps] = useState<boolean>(true); // Start simulated in Rio Branco Acre
-  const [simGpsCoords, setSimGpsCoords] = useState({ lat: -9.0445, lng: -68.6540 });
+  // Localização sempre real (GPS do telefone): sem fonte simulada.
 
   // GPS Track Recording States (loaded from localStorage to survive background suspension)
   const [isRecordingGpsTrack, setIsRecordingGpsTrack] = useState<boolean>(() => {
@@ -995,7 +799,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   // Image caches to hold renders of offline files and tile servers
   const tileCache = useRef<Map<string, HTMLImageElement>>(new Map());
   const failedTileUrls = useRef<Set<string>>(new Set());
-  const warmedTileUrls = useRef<Set<string>>(new Set());
+  const tileRetryCount = useRef<Map<string, number>>(new Map());
   const mapImageCache = useRef<Map<string, HTMLImageElement>>(new Map());
 
   // Trigger manual canvas paint
@@ -1022,9 +826,10 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     };
   }, []);
 
-  // Evict old DB tiles in the background when maps open, and clear raw memory on exit
+  // Despejo LRU do cache automático em segundo plano ao abrir os Mapas
+  // (sem expiração por idade) e liberação de memória ao sair
   useEffect(() => {
-    dbCleanupOldTiles().catch(err => console.warn("Failed to clean up old tiles:", err));
+    dbTrimTileCache().catch(err => console.warn("Failed to clean up old tiles:", err));
 
     return () => {
       // Cleanup all Blob URLs cached when exiting the Maps module to immediately free memory!
@@ -1035,7 +840,6 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       });
       tileCache.current.clear();
       failedTileUrls.current.clear();
-      warmedTileUrls.current.clear();
 
       mapImageCache.current.forEach(img => {
         if (img.src && img.src.startsWith('blob:')) {
@@ -1055,10 +859,6 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   useEffect(() => {
     localStorage.setItem('president_map_zoom', zoom.toString());
   }, [zoom]);
-
-  useEffect(() => {
-    localStorage.setItem('president_base_map', baseMap);
-  }, [baseMap]);
 
   useEffect(() => {
     localStorage.setItem('president_active_map_ids', JSON.stringify(activeMapIds));
@@ -1140,9 +940,40 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       }
     });
 
-    dbGetKmls().then(kmls => {
+    dbGetKmls().then(async kmls => {
+      // Ordem de sobreposição salva (Subir/Descer das Camadas Vetoriais)
+      try {
+        const savedOrder = JSON.parse(localStorage.getItem('president_vector_order') || '[]') as string[];
+        if (savedOrder.length > 0) {
+          kmls.sort((a, b) => {
+            const idxA = savedOrder.indexOf(a.id);
+            const idxB = savedOrder.indexOf(b.id);
+            if (idxA === -1) return 1;
+            if (idxB === -1) return -1;
+            return idxA - idxB;
+          });
+        }
+      } catch (e) {}
       setKmlLayers(kmls);
+      // Carrega geometria/atributos das camadas compactas (offline)
+      let loadedCompact = false;
+      for (const layer of kmls) {
+        if (layer.compact && !compactRuntimesRef.current.has(layer.id)) {
+          try {
+            const data = await dbGetCompactLayer(layer.id);
+            if (data) {
+              compactRuntimesRef.current.set(layer.id, new CompactLayerRuntime(data));
+              loadedCompact = true;
+            }
+          } catch (e) {
+            console.warn('Falha ao carregar camada compacta:', layer.name, e);
+          }
+        }
+      }
+      if (loadedCompact) setCompactLayersVersion(v => v + 1);
     });
+
+    dbGetCarAttrTables().then(tables => setCarAttrTables(tables)).catch(() => {});
 
     // Handle Resize
     if (containerRef.current) {
@@ -1175,7 +1006,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     setGpsCoords({ lat, lng, accuracy });
 
     // 3. If track recording is active and not in simulated mode, apply strict GIS filtering
-    if (isRecordingGpsTrack && !simulatedGps) {
+    if (isRecordingGpsTrack) {
       // Quality Gate 1: Accuracy filter (satellite GPS is <= 45m; cellular antennas/WiFi guesses are > 50m up to 100km)
       if (accuracy > 45) {
         console.warn(`[GPS Filter] Ponto descartado: baixa precisão (±${accuracy.toFixed(1)}m > 45m)`);
@@ -1232,7 +1063,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       { enableHighAccuracy: true, maximumAge: 1000, timeout: 5000 }
     );
     return () => navigator.geolocation.clearWatch(watchId);
-  }, [isRecordingGpsTrack, simulatedGps]);
+  }, [isRecordingGpsTrack]);
 
   // Redraw whenever parameters adapt (wrapped in requestAnimationFrame to prevent state lockups and drop frames on high interactions like pan/pinch)
   useEffect(() => {
@@ -1240,7 +1071,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       triggerRedraw();
     });
     return () => cancelAnimationFrame(frameId);
-  }, [center, zoom, rotation, activeMapIds, baseMap, kmlLayers, selectedFeature, overlappingFeatures, overlappingIndex, gpsCoords, simulatedGps, simGpsCoords, dimensions, importedMaps, isRecordingGpsTrack, recordedTrackPoints]);
+  }, [center, zoom, rotation, activeMapIds, baseMap, kmlLayers, compactLayersVersion, selectedFeature, overlappingFeatures, overlappingIndex, gpsCoords, dimensions, importedMaps, isRecordingGpsTrack, recordedTrackPoints]);
 
   // Handle drawing operation over HTML5 Canvas
   useEffect(() => {
@@ -1250,7 +1081,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     if (!ctx) return;
 
     // Clear background
-    ctx.fillStyle = '#1a1c0e'; // military-900
+    ctx.fillStyle = '#dfe8ec'; // fundo neutro cinza-azulado (área sem tile em cache)
     ctx.fillRect(0, 0, dimensions.width, dimensions.height);
 
     const centerPixel = latLngToWorldPixel(center.lat, center.lng, zoom);
@@ -1261,7 +1092,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     ctx.rotate(-rotation);
 
     // Subtle base grid underneath tiles so uncached offline margins stay legible
-    ctx.strokeStyle = '#242814';
+    ctx.strokeStyle = '#c9d8df';
     ctx.lineWidth = 1;
     const bgStep = 64;
     const bgRangeX = Math.ceil(dimensions.width / bgStep) + 4;
@@ -1279,27 +1110,13 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       ctx.stroke();
     }
 
-    const resolveTileUrlForType = (type: BaseMapType, tz: number, x: number, y: number): string => {
-      if (type === 'osm') return `https://tile.openstreetmap.org/${tz}/${x}/${y}.png`;
-      if (type === 'satellite') return `https://mt1.google.com/vt/lyrs=s&x=${x}&y=${y}&z=${tz}`;
-      if (type === 'hybrid') return `https://mt1.google.com/vt/lyrs=y&x=${x}&y=${y}&z=${tz}`;
-      return '';
-    };
+    const resolveTileUrlForType = tileUrlForType;
 
-    const persistGoogleTileOffline = (url: string) => {
-      if (typeof caches === 'undefined' || !navigator.onLine || warmedTileUrls.current.has(url)) return;
-      warmedTileUrls.current.add(url);
-      caches.open('google-tiles-cache').then(async (cache) => {
-        const hit = await cache.match(url);
-        if (!hit) {
-          const res = await fetch(url, { mode: 'no-cors' });
-          if (res && (res.ok || res.type === 'opaque')) {
-            await cache.put(url, res);
-          }
-        }
-      }).catch(() => {});
-    };
-
+    // Cache automático da área visualizada (como AlpineQuest): todo tile
+    // exibido é gravado no IndexedDB (tiles_cache) e relido sem internet
+    // ao voltar à mesma área/zoom. Tiles antigos guardados no Cache
+    // Storage (tiles de versões anteriores) são lidos e
+    // migrados para o IndexedDB, sem apagar nada. Sem botão e sem aviso.
     const requestTileImage = (tileUrl: string, offlineCacheOnly = false) => {
       if (!tileUrl || tileCache.current.has(tileUrl)) return;
 
@@ -1316,92 +1133,129 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       }
       tileCache.current.set(tileUrl, loadingImg);
 
-      const isGoogleTile = tileUrl.includes('google.com');
-      if (isGoogleTile) {
+      const scheduleRetry = () => {
+        // Tile que falhou (rede instável) é tentado de novo algumas
+        // vezes, em vez de deixar faixa vazia permanente no mapa.
+        const attempts = (tileRetryCount.current.get(tileUrl) || 0) + 1;
+        tileRetryCount.current.set(tileUrl, attempts);
+        if (attempts <= 3 && navigator.onLine) {
+          setTimeout(() => {
+            const img = tileCache.current.get(tileUrl);
+            if (img && !(img.complete && img.naturalWidth > 0)) {
+              tileCache.current.delete(tileUrl);
+              failedTileUrls.current.delete(tileUrl);
+              triggerRedraw();
+            }
+          }, 1200 * attempts);
+        }
+      };
+      const showImage = (src: string) => {
         loadingImg.onload = () => {
           failedTileUrls.current.delete(tileUrl);
-          if (!offlineCacheOnly) persistGoogleTileOffline(tileUrl);
+          tileRetryCount.current.delete(tileUrl);
           triggerRedraw();
         };
         loadingImg.onerror = () => {
           failedTileUrls.current.add(tileUrl);
+          scheduleRetry();
           triggerRedraw();
         };
-        loadingImg.src = tileUrl;
-        if (!offlineCacheOnly) persistGoogleTileOffline(tileUrl);
-      } else {
-        dbGetTile(tileUrl).then(dataUrlOrBlob => {
-          if (dataUrlOrBlob) {
-            loadingImg.onload = () => {
-              failedTileUrls.current.delete(tileUrl);
-              triggerRedraw();
-            };
-            loadingImg.onerror = () => {
-              failedTileUrls.current.add(tileUrl);
-              triggerRedraw();
-            };
-            loadingImg.src = dataUrlOrBlob instanceof Blob ? URL.createObjectURL(dataUrlOrBlob) : dataUrlOrBlob;
-          } else if (!offlineCacheOnly && navigator.onLine) {
-            fetch(tileUrl)
-              .then(response => {
-                if (!response.ok) throw new Error("HTTP error " + response.status);
-                return response.blob();
-              })
-              .then(blob => {
-                dbSaveTile(tileUrl, blob).catch(err => console.warn("Failed to save tile:", err));
-                const objectUrl = URL.createObjectURL(blob);
-                loadingImg.onload = () => {
-                  failedTileUrls.current.delete(tileUrl);
-                  triggerRedraw();
-                };
-                loadingImg.src = objectUrl;
-              })
-              .catch(() => {
-                loadingImg.crossOrigin = "anonymous";
-                loadingImg.onload = () => {
-                  failedTileUrls.current.delete(tileUrl);
-                  triggerRedraw();
-                };
-                loadingImg.onerror = () => {
-                  failedTileUrls.current.add(tileUrl);
-                  triggerRedraw();
-                };
-                loadingImg.src = tileUrl;
-              });
-          } else {
-            // Offline fallback via Service Worker CacheStorage if present
-            loadingImg.onload = () => {
-              failedTileUrls.current.delete(tileUrl);
-              triggerRedraw();
-            };
-            loadingImg.onerror = () => {
-              failedTileUrls.current.add(tileUrl);
-              triggerRedraw();
-            };
-            loadingImg.src = tileUrl;
+        loadingImg.src = src;
+      };
+      const markFailed = () => {
+        // Sem tile em cache e sem rede: fundo neutro, sem quebrar e sem
+        // indicador de conexão. O desenho tenta tile pai/filho/reserva.
+        failedTileUrls.current.add(tileUrl);
+        scheduleRetry();
+        triggerRedraw();
+      };
+
+      (async () => {
+        try {
+          const cached = await dbGetTile(tileUrl);
+          if (cached) {
+            showImage(cached instanceof Blob ? URL.createObjectURL(cached) : cached);
+            return;
           }
-        }).catch(() => {
+        } catch (e) { /* segue para legado/rede */ }
+
+        // Legado: Cache Storage (service worker / tiles guardados por versões anteriores)
+        if (typeof caches !== 'undefined') {
+          try {
+            const hit = await caches.match(tileUrl);
+            if (hit) {
+              const blob = await hit.blob();
+              if (blob.size > 0) {
+                dbSaveTile(tileUrl, blob).catch(() => {});
+                showImage(URL.createObjectURL(blob));
+                return;
+              }
+              // Resposta opaca sem corpo legível: o service worker serve
+              // o tile direto do Cache Storage pelo <img>.
+              showImage(tileUrl);
+              return;
+            }
+          } catch (e) { /* segue para rede */ }
+        }
+
+        if (offlineCacheOnly || !navigator.onLine) {
+          markFailed();
+          return;
+        }
+
+        // Online e tile exibido: busca uma vez e grava automaticamente.
+        // O servidor de tiles do Google responde com CORS liberado
+        // (Access-Control-Allow-Origin: *), então o corpo é legível e o
+        // tile vai para o IndexedDB; sem CORS, cai para no-cors +
+        // Cache Storage no catch abaixo.
+        try {
+          const response = await fetch(tileUrl);
+          if (!response.ok && response.type !== 'opaque') {
+            throw new Error('HTTP ' + response.status);
+          }
+          // Rede de segurança: guarda também no Cache Storage que o
+          // service worker lê (resposta opaca do Google nem sempre tem
+          // corpo legível para gravar no IndexedDB).
+          if (typeof caches !== 'undefined') {
+            caches.open('google-tiles-cache')
+              .then(cache => cache.put(tileUrl, response.clone()))
+              .catch(() => {});
+          }
+          const blob = await response.blob();
+          if (blob.size > 0) {
+            dbSaveTile(tileUrl, blob).catch(err => console.warn("Failed to save tile:", err));
+            showImage(URL.createObjectURL(blob));
+          } else {
+            showImage(tileUrl);
+          }
+        } catch (e) {
+          // Sem CORS/rede instável: tenta no-cors gravando no Cache
+          // Storage que o service worker lê; por fim <img> direto.
+          try {
+            const opaque = await fetch(tileUrl, { mode: 'no-cors' });
+            if (typeof caches !== 'undefined' && (opaque.ok || opaque.type === 'opaque')) {
+              const cache = await caches.open('google-tiles-cache');
+              await cache.put(tileUrl, opaque);
+            }
+          } catch (e2) { /* segue para o <img> */ }
           loadingImg.crossOrigin = "anonymous";
-          loadingImg.onload = () => {
-            failedTileUrls.current.delete(tileUrl);
-            triggerRedraw();
-          };
-          loadingImg.onerror = () => {
-            failedTileUrls.current.add(tileUrl);
-            triggerRedraw();
-          };
-          loadingImg.src = tileUrl;
-        });
-      }
+          showImage(tileUrl);
+        }
+      })();
     };
 
     // 1. CHOOSE BASE MAP TILES
-    if (baseMap !== 'none') {
+    {
       const tileZoom = Math.floor(zoom);
       const centerPixelAtTileZoom = latLngToWorldPixel(center.lat, center.lng, tileZoom);
       const centerTileX = Math.floor(centerPixelAtTileZoom.x / TILE_SIZE);
       const centerTileY = Math.floor(centerPixelAtTileZoom.y / TILE_SIZE);
-      const gridExtent = 3; // Render a 7x7 grid to cover rotational corners
+      // Grade dimensionada pela tela + vizinhos imediatos (pré-busca
+      // discreta da borda, sem download em massa). Com o mapa rotacionado,
+      // amplia para cobrir os cantos.
+      const tileScale = Math.pow(2, zoom - tileZoom);
+      const gridExtentX = rotation !== 0 ? 3 : Math.min(3, Math.ceil(dimensions.width / (TILE_SIZE * tileScale) / 2) + 1);
+      const gridExtentY = rotation !== 0 ? 3 : Math.min(3, Math.ceil(dimensions.height / (TILE_SIZE * tileScale) / 2) + 1);
 
       const numTiles = Math.pow(2, tileZoom);
 
@@ -1418,8 +1272,8 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         }
       }
 
-      for (let dx = -gridExtent; dx <= gridExtent; dx++) {
-        for (let dy = -gridExtent; dy <= gridExtent; dy++) {
+      for (let dx = -gridExtentX; dx <= gridExtentX; dx++) {
+        for (let dy = -gridExtentY; dy <= gridExtentY; dy++) {
           const tx = centerTileX + dx;
           const ty = centerTileY + dy;
 
@@ -1574,6 +1428,50 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       ctx.lineWidth = lineWidth;
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
+      ctx.globalAlpha = layer.opacity ?? 1;
+
+      // Camada compacta grande (shapefile CAR): índice espacial consulta
+      // só a área visível (com teto + descarte sub-pixel quando afastado),
+      // um único caminho no canvas e decimação de pontos em pixels.
+      // Apenas contorno, sem preenchimento (ver diretriz abaixo).
+      if (layer.compact) {
+        const runtime = compactRuntimesRef.current.get(layer.id);
+        if (runtime) {
+          const data = runtime.data;
+          const visibleIdx = runtime.queryForDraw(vpMinLng, vpMinLat, vpMaxLng, vpMaxLat, zoom);
+          ctx.beginPath();
+          for (const fi of visibleIdx) {
+            const ringStart = data.featureRingStart[fi];
+            const ringCount = data.featureRingCount[fi];
+            for (let r = 0; r < ringCount; r++) {
+              const start = data.ringPointStart[ringStart + r];
+              const count = data.ringPointCount[ringStart + r];
+              let lastX = Infinity;
+              let lastY = Infinity;
+              for (let p = 0; p < count; p++) {
+                const lng = data.coords[(start + p) * 2] / QUANT;
+                const lat = data.coords[(start + p) * 2 + 1] / QUANT;
+                const wPx = latLngToWorldPixel(lat, lng, zoom);
+                const px = wPx.x - centerPixel.x;
+                const py = wPx.y - centerPixel.y;
+                if (p === 0) {
+                  ctx.moveTo(px, py);
+                  lastX = px;
+                  lastY = py;
+                } else if (Math.abs(px - lastX) + Math.abs(py - lastY) >= 1.2) {
+                  ctx.lineTo(px, py);
+                  lastX = px;
+                  lastY = py;
+                }
+              }
+              ctx.closePath();
+            }
+          }
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+        return;
+      }
 
       layer.features.forEach(feat => {
         if (!feat.coordinates || feat.coordinates.length === 0) return;
@@ -1639,6 +1537,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           // Polygon labels are removed per user request to keep visual clean and uncluttered without visual pollution.
         }
       });
+      ctx.globalAlpha = 1;
     });
 
     // 3.4. DRAW OUTLINES FOR OTHER OVERLAPPING PROPERTIES IN CLUSTER
@@ -1774,7 +1673,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     }
 
     // 4. DRAW GPS USER POSITION (Active Beacon)
-    const positionToShow = simulatedGps ? simGpsCoords : gpsCoords;
+    const positionToShow = gpsCoords;
     if (positionToShow) {
       const gpsPixel = latLngToWorldPixel(positionToShow.lat, positionToShow.lng, zoom);
       const gx = gpsPixel.x - centerPixel.x;
@@ -2203,7 +2102,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
     // 5. DRAW COMPASS ACCENT (Static decal)
     ctx.lineWidth = 2;
-  }, [paintCount, dimensions, center, zoom, rotation, activeMapIds, baseMap, kmlLayers, selectedFeature, overlappingFeatures, overlappingIndex, gpsCoords, simulatedGps, simGpsCoords, savedPoints, savedDistances, savedAreas, measurePoints, areaPoints, measuringMode, isRecordingGpsTrack, recordedTrackPoints]);
+  }, [paintCount, dimensions, center, zoom, rotation, activeMapIds, baseMap, kmlLayers, compactLayersVersion, selectedFeature, overlappingFeatures, overlappingIndex, gpsCoords, savedPoints, savedDistances, savedAreas, measurePoints, areaPoints, measuringMode, isRecordingGpsTrack, recordedTrackPoints]);
 
   // Helpers for locating screen coordinate of lat/lng
   const getScreenPos = (lat: number, lng: number) => {
@@ -2268,10 +2167,81 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   const findAllFeaturesAt = (sx: number, sy: number) => {
     const centerPixel = latLngToWorldPixel(center.lat, center.lng, zoom);
     const matchedList: Array<NonNullable<typeof selectedFeature>> = [];
-    
+    const tapLatLng = screenToLatLng(sx, sy);
+    // Tolerância de toque (12 px) em graus, para pré-filtro por bbox.
+    const tolDeg = (12 * 360) / (256 * Math.pow(2, zoom));
+
     for (const layer of kmlLayers) {
       if (!layer.visible) continue;
+
+      // Camada compacta grande: índice espacial acha os candidatos no
+      // ponto tocado; só as feições atingidas são materializadas p/ o balão.
+      if (layer.compact) {
+        const runtime = compactRuntimesRef.current.get(layer.id);
+        if (!runtime) continue;
+        const candidates = runtime.queryBbox(
+          tapLatLng.lng - tolDeg, tapLatLng.lat - tolDeg,
+          tapLatLng.lng + tolDeg, tapLatLng.lat + tolDeg,
+        );
+        for (const fi of candidates) {
+          let matched = runtime.pointInFeature(fi, tapLatLng.lng, tapLatLng.lat);
+          const rings = runtime.featureRings(fi);
+          if (!matched) {
+            // Perto da divisa (<= 12 px), como no comportamento original.
+            outer: for (const ring of rings) {
+              const pts = ring.map(pt => getScreenPos(pt.lat, pt.lng));
+              for (let i = 0; i < pts.length; i++) {
+                const next = pts[(i + 1) % pts.length];
+                if (distToSegment({ x: sx, y: sy }, pts[i], next) <= 12) {
+                  matched = true;
+                  break outer;
+                }
+              }
+            }
+          }
+          if (!matched) continue;
+          const row = attrRowAt(runtime.data.attrs, fi);
+          const display = attrDisplay(row);
+          const isDemonstrative = layer.demonstrativo === true
+            || isDemonstrativeLayerName(layer.name) || isDemonstrativeLayerName(layer.id);
+          matchedList.push({
+            name: isDemonstrative
+              ? `[DEMONSTRATIVO — NÃO OFICIAL] ${display.numCar || row.nomeImovel || `Imóvel Rural #${fi + 1}`}`
+              : (display.numCar || row.nomeImovel || `Imóvel Rural #${fi + 1}`),
+            description: buildAttrDescription(row, isDemonstrative),
+            type: 'Polygon',
+            layerName: layer.name,
+            layerColor: layer.color,
+            lat: rings[0]?.[0]?.lat ?? tapLatLng.lat,
+            lng: rings[0]?.[0]?.lng ?? tapLatLng.lng,
+            coordinates: rings[0],
+            rings,
+            numCar: display.numCar,
+            municipio: display.municipio,
+            areaHa: display.areaHa,
+            proprietario: display.proprietario,
+            situacao: display.condicao && display.situacao
+              ? `${display.situacao} (${display.condicao})`
+              : display.situacao || display.condicao,
+            moduloFiscal: display.moduloFiscal,
+            tipoImovel: display.tipoImovel,
+            dataCadastro: display.dataCadastro,
+            dataAtualizacao: display.dataAtualizacao,
+            properties: undefined,
+          });
+        }
+        continue;
+      }
+
       for (const feat of layer.features) {
+        // Pré-filtro por bbox: não projeta anéis de feições longe do toque.
+        if (feat.bbox) {
+          const [fMinLng, fMinLat, fMaxLng, fMaxLat] = feat.bbox;
+          if (tapLatLng.lng < fMinLng - tolDeg || tapLatLng.lng > fMaxLng + tolDeg
+            || tapLatLng.lat < fMinLat - tolDeg || tapLatLng.lat > fMaxLat + tolDeg) {
+            continue;
+          }
+        }
         if (!feat.coordinates || feat.coordinates.length === 0) continue;
         
         const ringsToCheck = (feat.rings && feat.rings.length > 0) ? feat.rings : [feat.coordinates];
@@ -2726,7 +2696,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     
     // Generate valid KML string for download
     const kmlHeader = `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2">\n  <Document>\n    <name>Saved Points</name>\n`;
-    const kmlBody = savedPoints.map(pt => `    <Placemark>\n      <name>${pt.name}</name>\n      <description>Salvo via Aplicações Ambientais\nLatitude: ${decimalToDMS(pt.lat, 'lat')}\nLongitude: ${decimalToDMS(pt.lng, 'lng')}</description>\n      <Point>\n        <coordinates>${pt.lng},${pt.lat},0</coordinates>\n      </Point>\n    </Placemark>\n`).join('');
+    const kmlBody = savedPoints.map(pt => `    <Placemark>\n      <name>${pt.name}</name>\n      <description>Salvo via Aplicações BPA\nLatitude: ${decimalToDMS(pt.lat, 'lat')}\nLongitude: ${decimalToDMS(pt.lng, 'lng')}</description>\n      <Point>\n        <coordinates>${pt.lng},${pt.lat},0</coordinates>\n      </Point>\n    </Placemark>\n`).join('');
     const kmlFooter = `  </Document>\n</kml>`;
     const fullKml = kmlHeader + kmlBody + kmlFooter;
     
@@ -2749,7 +2719,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     <name>${sd.name}</name>
     <Placemark>
       <name>${sd.name}</name>
-      <description>Trajeto medido via Aplicações Ambientais\nDistância Total: ${sd.distance.toFixed(2)} km</description>
+      <description>Trajeto medido via Aplicações BPA\nDistância Total: ${sd.distance.toFixed(2)} km</description>
       <LineString>
         <tessellate>1</tessellate>
         <coordinates>${sd.points.map(p => `${p.lng},${p.lat},0`).join(' ')}</coordinates>
@@ -2773,7 +2743,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     <name>${sa.name}</name>
     <Placemark>
       <name>${sa.name}</name>
-      <description>Área de terra medida via Aplicações Ambientais\nTamanho Total: ${sa.area.toFixed(2)} há</description>
+      <description>Área de terra medida via Aplicações BPA\nTamanho Total: ${sa.area.toFixed(2)} há</description>
       <Polygon>
         <outerBoundaryIs>
           <LinearRing>
@@ -2900,19 +2870,16 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     }
   }, [center]);
 
-  // Start a completely fresh GPS track recording
-  const startNewRecording = (customName: string) => {
+  // Start a completely fresh GPS track recording (real GPS only).
+  const startNewRecording = (customName: string): boolean => {
     const finalName = customName.trim() || `TRILHA GPS ${savedPoints.filter(p => p.isTrack).length + 1}`;
     const startTime = Date.now();
-    
+
     setRecordedTrackStartTime(startTime);
     setRecordedTrackElapsedTime(0);
-    
+
     let initialPoints: Array<{ lat: number; lng: number; time?: number; accuracy?: number }> = [];
-    if (simulatedGps) {
-      initialPoints = [{ lat: simGpsCoords.lat, lng: simGpsCoords.lng, time: startTime, accuracy: 5 }];
-      lastAcceptedGpsRef.current = { lat: simGpsCoords.lat, lng: simGpsCoords.lng, time: startTime, accuracy: 5 };
-    } else if (gpsCoords && gpsCoords.accuracy <= 45 && !(gpsCoords.lat === 0 && gpsCoords.lng === 0)) {
+    if (gpsCoords && gpsCoords.accuracy <= 45 && !(gpsCoords.lat === 0 && gpsCoords.lng === 0)) {
       initialPoints = [{ lat: gpsCoords.lat, lng: gpsCoords.lng, time: startTime, accuracy: gpsCoords.accuracy }];
       lastAcceptedGpsRef.current = { lat: gpsCoords.lat, lng: gpsCoords.lng, time: startTime, accuracy: gpsCoords.accuracy };
     } else {
@@ -2923,8 +2890,9 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     setRecordedTrackDistance(0);
     setTrackName(finalName);
     setIsRecordingGpsTrack(true);
-    
+
     showTemporaryStatus(`Gravação de trilha iniciada: ${finalName}`);
+    return true;
   };
 
   // Keep-Alive background systems: Screen Wake Lock + Web Audio API + HTML5 Audio + Web Worker + MediaSession + Median.co Bridge
@@ -3034,7 +3002,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         worker.onmessage = (e) => {
           if (e.data === 'tick') {
             // Force hardware GPS position query even if watchPosition entered low-power state
-            if (navigator.geolocation && !simulatedGps) {
+            if (navigator.geolocation) {
               navigator.geolocation.getCurrentPosition(
                 (pos) => processGpsPosition(pos),
                 (err) => console.warn("Background GPS tick query:", err.message),
@@ -3117,7 +3085,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     return () => {
       stopKeepAlive();
     };
-  }, [isRecordingGpsTrack, simulatedGps]);
+  }, [isRecordingGpsTrack]);
 
   // Handle visibility changes to re-acquire wake lock & trigger immediate position fix upon unlock
   useEffect(() => {
@@ -3132,7 +3100,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           }
         }
         // Query GPS hardware immediately upon phone unlock
-        if (navigator.geolocation && !simulatedGps) {
+        if (navigator.geolocation) {
           navigator.geolocation.getCurrentPosition(
             (pos) => processGpsPosition(pos),
             (err) => console.warn(err),
@@ -3146,9 +3114,9 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [isRecordingGpsTrack, simulatedGps]);
+  }, [isRecordingGpsTrack]);
 
-  // Effect 1: Handle GPS recording time ticking & simulated movement
+  // Effect 1: Handle GPS recording time ticking
   useEffect(() => {
     if (!isRecordingGpsTrack) return;
 
@@ -3161,39 +3129,14 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         setRecordedTrackElapsedTime(prev => prev + 1);
       }
 
-      // If simulated, update position to create realistic walking movement
-      if (simulatedGps) {
-        setSimGpsCoords(prev => {
-          const deltaLat = 0.00006 + (Math.random() - 0.4) * 0.00002;
-          const deltaLng = 0.00008 + (Math.random() - 0.4) * 0.00002;
-          const newPos = {
-            lat: prev.lat + deltaLat,
-            lng: prev.lng + deltaLng,
-            time: Date.now(),
-            accuracy: 5
-          };
-          setRecordedTrackPoints(pts => {
-            if (pts.length === 0) return [newPos];
-            const last = pts[pts.length - 1];
-            const distM = calculateHaversineDistance(last, newPos) * 1000;
-            if (distM >= 0.5) {
-              setRecordedTrackDistance(d => d + distM);
-              return [...pts, newPos];
-            }
-            return pts;
-          });
-          return newPos;
-        });
-      }
     }, 1000);
 
     return () => clearInterval(intervalId);
-  }, [isRecordingGpsTrack, simulatedGps, recordedTrackStartTime]);
+  }, [isRecordingGpsTrack, recordedTrackStartTime]);
 
   // Center map on target coordinate
   const centerOnGps = () => {
     showTemporaryStatus("Buscando localização real do smartphone...");
-    setSimulatedGps(false);
 
     if (!navigator.geolocation) {
       showTemporaryStatus("GPS não suportado neste aparelho.");
@@ -3279,12 +3222,15 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   // Share georeferenced map
   const handleShareMap = async (map: ImportedMap) => {
-    const shareText = `Aplicações Ambientais - Mapa Georreferenciado\n\nNome: ${map.name}\nCoordenada Top-Left: ${map.topLeft.lat}, ${map.topLeft.lng}\nCoordenada Bottom-Right: ${map.bottomRight.lat}, ${map.bottomRight.lng}\n\nAbra no aplicativo para navegar georreferenciado!`;
+    const manualWarning = (map.manualPositioning || map.georeferenced === false)
+      ? '\n\n⚠️ ATENÇÃO: mapa SEM GEORREFERENCIAMENTO — posicionado manualmente (local estimado). Não usar para navegação ou fiscalização precisa.'
+      : '';
+    const shareText = `Aplicações BPA - Mapa Georreferenciado\n\nNome: ${map.name}\nCoordenada Top-Left: ${map.topLeft.lat}, ${map.topLeft.lng}\nCoordenada Bottom-Right: ${map.bottomRight.lat}, ${map.bottomRight.lng}${manualWarning}\n\nAbra no aplicativo para navegar georreferenciado!`;
     
     try {
       if (navigator.share) {
         await navigator.share({
-          title: `Aplicações Ambientais - ${map.name}`,
+          title: `Aplicações BPA - ${map.name}`,
           text: shareText
         });
         showTemporaryStatus("Opções de compartilhamento abertas!");
@@ -3325,7 +3271,9 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
             width: sharedMap.width || 800,
             height: sharedMap.height || 600,
             topLeft: sharedMap.topLeft,
-            bottomRight: sharedMap.bottomRight
+            bottomRight: sharedMap.bottomRight,
+            georeferenced: typeof sharedMap.georeferenced === 'boolean' ? sharedMap.georeferenced : undefined,
+            manualPositioning: typeof sharedMap.manualPositioning === 'boolean' ? sharedMap.manualPositioning : undefined
           };
           await dbSaveMap(newMap);
           const maps = await dbGetMaps();
@@ -3336,7 +3284,9 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
             lng: newMap.topLeft.lng + (newMap.bottomRight.lng - newMap.topLeft.lng) / 2
           });
           setZoom(15);
-          showTemporaryStatus(`Mapa compartilhado '${newMap.name}' importado do JSON!`);
+          showTemporaryStatus(newMap.manualPositioning || newMap.georeferenced === false
+            ? `⚠️ Mapa '${newMap.name}' importado SEM GEORREFERENCIAMENTO — posicionado manualmente (local estimado).`
+            : `Mapa compartilhado '${newMap.name}' importado do JSON!`);
           return;
         } else {
           showTemporaryStatus("Arquivo JSON de mapa inválido.");
@@ -3408,17 +3358,35 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
             }
           }
 
-          parsedCorners = {
-            topLeft: { lat: tlLat, lng: tlLng },
-            bottomRight: { lat: brLat, lng: brLng }
-          };
+          const cornersAreValid = [tlLat, brLat, tlLng, brLng].every(Number.isFinite)
+            && tlLat > brLat && brLng > tlLng
+            && Math.abs(tlLat) <= 90 && Math.abs(brLat) <= 90
+            && Math.abs(tlLng) <= 180 && Math.abs(brLng) <= 180
+            && (tlLat - brLat) < 10 && (brLng - tlLng) < 10;
+          if (cornersAreValid) {
+            parsedCorners = {
+              topLeft: { lat: tlLat, lng: tlLng },
+              bottomRight: { lat: brLat, lng: brLng }
+            };
+          }
         }
       }
 
-      // Default calibration boundaries if no geodata found in raw dictionary metadata
+      // No reliable georeferencing metadata: NEVER position silently.
+      // Only import after explicit user confirmation, marked as manual.
+      const hasGeoreferencing = !!parsedCorners;
       if (!parsedCorners) {
-        showTemporaryStatus("Calculando referenciamento espacial...");
-        // Auto-sets boundary near Rio Branco forest block
+        const confirmedManual = window.confirm(
+          '⚠️ GeoPDF SEM GEORREFERENCIAMENTO\n\n' +
+          'Não foram detectados metadados confiáveis de coordenadas neste PDF.\n\n' +
+          'Se continuar, o mapa será posicionado MANUALMENTE em um local estimado próximo a Rio Branco-AC e ficará marcado como "sem georreferenciamento — posicionado manualmente". ' +
+          'Ele NÃO deve ser usado para navegação ou fiscalização precisa.\n\n' +
+          'OK = importar posicionado manualmente\nCancelar = não importar'
+        );
+        if (!confirmedManual) {
+          showTemporaryStatus('Importação cancelada: GeoPDF sem georreferenciamento detectado.');
+          return;
+        }
         parsedCorners = {
           topLeft: { lat: BASE_LAT + 0.015, lng: BASE_LNG - 0.015 },
           bottomRight: { lat: BASE_LAT - 0.015, lng: BASE_LNG + 0.015 }
@@ -3454,7 +3422,9 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         width: viewport.width,
         height: viewport.height,
         topLeft: parsedCorners.topLeft,
-        bottomRight: parsedCorners.bottomRight
+        bottomRight: parsedCorners.bottomRight,
+        georeferenced: hasGeoreferencing,
+        manualPositioning: !hasGeoreferencing
       };
 
       await dbSaveMap(newMap);
@@ -3468,7 +3438,9 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         lng: parsedCorners.topLeft.lng + (parsedCorners.bottomRight.lng - parsedCorners.topLeft.lng) / 2
       });
       setZoom(15);
-      showTemporaryStatus(`Mapa Georreferenciado '${newMap.name}' importado com sucesso!`);
+      showTemporaryStatus(hasGeoreferencing
+        ? `Mapa Georreferenciado '${newMap.name}' importado com sucesso!`
+        : `⚠️ Mapa '${newMap.name}' importado SEM GEORREFERENCIAMENTO — posicionado manualmente (local estimado).`);
     } catch (err: any) {
       console.error(err);
       showTemporaryStatus(`Erro ao importar PDF: ${err.message || err}`);
@@ -3479,6 +3451,11 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   const focusOnLayer = (layer: KmlData) => {
     let minLat = 90, maxLat = -90, minLng = 180, maxLng = -180;
     let hasCoords = false;
+
+    if (layer.compact) {
+      [minLng, minLat, maxLng, maxLat] = layer.compact.bbox;
+      hasCoords = Number.isFinite(minLng) && Number.isFinite(maxLng);
+    }
 
     layer.features.forEach(f => {
       if (f.bbox) {
@@ -3510,10 +3487,168 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       if (maxDelta < 0.03) setZoom(15);
       else if (maxDelta < 0.1) setZoom(13);
       else if (maxDelta < 0.3) setZoom(11);
-      else setZoom(9);
+      else if (maxDelta < 1.2) setZoom(9);
+      else if (maxDelta < 3) setZoom(8);
+      else setZoom(7);
 
-      showTemporaryStatus(`Visualizando limites da camada '${layer.name}'`);
+      showTemporaryStatus(`Visualizando limites da camada '${displayLayerName(layer.name)}'`);
     }
+  };
+
+
+  // --- CAMADAS COMPACTAS GRANDES + CSV CAR (associação por cod_imovel) ---
+  const appendVectorOrder = (id: string) => {
+    try {
+      const order = JSON.parse(localStorage.getItem('president_vector_order') || '[]') as string[];
+      if (!order.includes(id)) {
+        order.push(id);
+        localStorage.setItem('president_vector_order', JSON.stringify(order));
+      }
+    } catch (e) {}
+  };
+
+  const refreshKmlLayersFromDb = async (): Promise<KmlData[]> => {
+    const kmls = await dbGetKmls();
+    try {
+      const savedOrder = JSON.parse(localStorage.getItem('president_vector_order') || '[]') as string[];
+      if (savedOrder.length > 0) {
+        kmls.sort((a, b) => {
+          const idxA = savedOrder.indexOf(a.id);
+          const idxB = savedOrder.indexOf(b.id);
+          if (idxA === -1) return 1;
+          if (idxB === -1) return -1;
+          return idxA - idxB;
+        });
+      }
+    } catch (e) {}
+    setKmlLayers(kmls);
+    return kmls;
+  };
+
+  const importProgressReporter = (fileName: string) => {
+    let lastPct = -1;
+    return ({ phase, done, total }: { phase: string; done: number; total: number }) => {
+      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : null;
+      if (pct !== null && pct === lastPct) return;
+      lastPct = pct ?? -1;
+      setVectorUploadProgress(pct);
+      setVectorUploadStatus(total > 0
+        ? `${fileName}: ${phase} — ${done.toLocaleString('pt-BR')} de ${total.toLocaleString('pt-BR')} (${pct}%)`
+        : `${fileName}: ${phase} — ${done.toLocaleString('pt-BR')} linhas...`);
+    };
+  };
+
+  // Salva camada compacta já associando as tabelas CSV CAR guardadas
+  // (fluxo CSV -> ZIP: a tabela esperava os polígonos).
+  const saveCompactVectorLayer = async (params: {
+    id: string;
+    name: string;
+    format: KmlData['format'];
+    demonstrativo?: boolean;
+    data: CompactLayerData;
+  }): Promise<{ layer: KmlData; csvMatched: number }> => {
+    const tables = await dbGetCarAttrTables().catch(() => [] as CarAttrTableRecord[]);
+    let csvMatched = 0;
+    let csvFileName: string | undefined;
+    for (const table of tables) {
+      const matched = mergeCsvIntoLayer(params.data, table.attrs);
+      if (matched > 0) {
+        csvMatched = matched;
+        csvFileName = table.fileName;
+      }
+    }
+    if (csvMatched > 0) {
+      params.data.csvMatched = csvMatched;
+      params.data.csvFileName = csvFileName;
+    }
+    await dbSaveCompactLayer(params.id, params.data);
+    const layer: KmlData = {
+      id: params.id,
+      name: params.name,
+      visible: true,
+      color: '#eab308',
+      thickness: 'grossa',
+      format: params.format,
+      demonstrativo: params.demonstrativo || undefined,
+      compact: {
+        featureCount: params.data.featureCount,
+        bbox: params.data.bbox,
+        csvMatched: csvMatched || undefined,
+        csvFileName,
+      },
+      features: [],
+    };
+    await dbSaveKml(layer);
+    appendVectorOrder(layer.id);
+    compactRuntimesRef.current.set(layer.id, new CompactLayerRuntime(params.data));
+    setCompactLayersVersion(v => v + 1);
+    return { layer, csvMatched };
+  };
+
+  // Aplica uma tabela CSV CAR às camadas já importadas (fluxo ZIP -> CSV).
+  const applyCsvTableToExistingLayers = async (
+    record: CarAttrTableRecord,
+  ): Promise<{ matched: number; layersTouched: number; polygonLayers: number }> => {
+    const layers = await dbGetKmls();
+    let matched = 0;
+    let layersTouched = 0;
+    let polygonLayers = 0;
+    for (const layer of layers) {
+      if (layer.compact) {
+        polygonLayers++;
+        let runtime = compactRuntimesRef.current.get(layer.id);
+        if (!runtime) {
+          const data = await dbGetCompactLayer(layer.id).catch(() => null);
+          if (!data) continue;
+          runtime = new CompactLayerRuntime(data);
+          compactRuntimesRef.current.set(layer.id, runtime);
+        }
+        const layerMatched = mergeCsvIntoLayer(runtime.data, record.attrs);
+        if (layerMatched > 0) {
+          matched += layerMatched;
+          layersTouched++;
+          runtime.data.csvMatched = layerMatched;
+          runtime.data.csvFileName = record.fileName;
+          runtime.invalidateDrawCache();
+          await dbSaveCompactLayer(layer.id, runtime.data);
+          await dbSaveKml({
+            ...layer,
+            compact: { ...layer.compact, csvMatched: layerMatched, csvFileName: record.fileName },
+          });
+        }
+      } else if (layer.features.length > 0) {
+        polygonLayers++;
+        const csvByCod = new Map<string, number>();
+        for (let i = 0; i < record.attrs.codImovel.length; i++) {
+          const cod = record.attrs.codImovel[i];
+          if (cod && !csvByCod.has(cod)) csvByCod.set(cod, i);
+        }
+        let layerMatched = 0;
+        for (const feat of layer.features) {
+          const cod = feat.numCar;
+          if (!cod) continue;
+          const idx = csvByCod.get(cod);
+          if (idx === undefined) continue;
+          const display = attrDisplay(attrRowAt(record.attrs, idx));
+          if (display.municipio) feat.municipio = display.municipio;
+          if (display.areaHa) feat.areaHa = display.areaHa;
+          if (display.moduloFiscal) feat.moduloFiscal = display.moduloFiscal;
+          if (display.tipoImovel) feat.tipoImovel = display.tipoImovel;
+          if (display.situacao) feat.situacao = display.condicao
+            ? `${display.situacao} (${display.condicao})` : display.situacao;
+          if (display.dataCadastro) feat.dataCadastro = display.dataCadastro;
+          if (display.dataAtualizacao) feat.dataAtualizacao = display.dataAtualizacao;
+          layerMatched++;
+        }
+        if (layerMatched > 0) {
+          matched += layerMatched;
+          layersTouched++;
+          await dbSaveKml(layer);
+        }
+      }
+    }
+    if (layersTouched > 0) setCompactLayersVersion(v => v + 1);
+    return { matched, layersTouched, polygonLayers };
   };
 
   // --- PARSE MULTI-FORMAT VECTOR FILES (.GPKG, .ZIP, .KML, .GEOJSON) ---
@@ -3522,8 +3657,14 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     if (!files || files.length === 0) return;
 
     setIsProcessingVectorFile(true);
+    setVectorUploadProgress(null);
+    const abortController = new AbortController();
+    vectorImportAbortRef.current = abortController;
     const fileList: File[] = Array.from(files);
     let successCount = 0;
+    const resultMessages: string[] = [];
+    const errorMessages: string[] = [];
+    let cancelled = false;
 
     try {
       for (let i = 0; i < fileList.length; i++) {
@@ -3531,14 +3672,19 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         const lowerName = file.name.toLowerCase();
         const ext = lowerName.split('.').pop() || '';
         const baseName = file.name.replace(/\.[^/.]+$/, "");
+        setVectorUploadProgress(null);
         setVectorUploadStatus(`[${i + 1}/${fileList.length}] Processando ${file.name}...`);
 
+        try {
         let isXmlGpx = ext === 'gpx' || lowerName.endsWith('.gpx.xml') || lowerName.endsWith('.gpx.txt');
         let preloadedText: string | null = null;
         if (!isXmlGpx && (ext === 'xml' || ext === 'txt' || ext === '')) {
-          preloadedText = await file.text();
-          if (/<gpx[\s>]/i.test(preloadedText.slice(0, 2000))) {
+          // Só o início do arquivo p/ detectar GPX (nada de ler tabela
+          // grande inteira na memória antes de saber o formato).
+          const head = await file.slice(0, 4096).text();
+          if (/<gpx[\s>]/i.test(head)) {
             isXmlGpx = true;
+            if (file.size <= 8 * 1024 * 1024) preloadedText = await file.text();
           }
         }
 
@@ -3647,6 +3793,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           };
 
           await dbSaveKml(newKml);
+          appendVectorOrder(newKml.id);
           successCount++;
         } else if (isXmlGpx) {
           setVectorUploadStatus(`Lendo arquivo GPX (${file.name})...`);
@@ -3903,59 +4050,204 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           };
 
           await dbSaveKml(newGpx);
+          appendVectorOrder(newGpx.id);
           successCount++;
 
           if (fileList.length === 1 && features.length > 0) {
             focusOnLayer(newGpx);
           }
-        } else if (ext === 'gpkg' || ext === 'zip' || ext === 'geojson' || ext === 'json') {
-          // Parse GPKG or Shapefile ZIP or GeoJSON with SICAR Engine
+        } else if (ext === 'zip') {
+          // Shapefile ZIP: parser em streaming (só campos essenciais do
+          // DBF, geometria quantizada, índice espacial) — base CAR com
+          // dezenas de milhares de polígonos sem travar o celular.
+          setVectorUploadStatus(`Lendo shapefile (${file.name})...`);
+          try {
+            const parsed = await parseShapefileZip(file, file.name, {
+              signal: abortController.signal,
+              onProgress: importProgressReporter(file.name),
+            });
+            const isDemonstrative = isDemonstrativeLayerName(file.name)
+              || isDemonstrativeLayerName(parsed.layerName);
+            setVectorUploadStatus(`Salvando camada (${file.name})...`);
+            const { layer, csvMatched } = await saveCompactVectorLayer({
+              id: file.name + '_' + Date.now() + '_' + i,
+              name: isDemonstrative ? displayLayerName(baseName) : baseName,
+              format: 'zip',
+              demonstrativo: isDemonstrative,
+              data: parsed.data,
+            });
+            successCount++;
+            resultMessages.push(
+              `Camada '${displayLayerName(layer.name)}': ${parsed.data.featureCount.toLocaleString('pt-BR')} polígonos desenhados no mapa` +
+              (csvMatched > 0
+                ? `, com atributos do CSV associados a ${csvMatched.toLocaleString('pt-BR')} imóveis por cod_imovel.`
+                : '.'),
+            );
+            if (fileList.length === 1) focusOnLayer(layer);
+          } catch (zipErr: any) {
+            // Aparelho sem DecompressionStream: ZIP pequeno ainda entra
+            // pelo caminho antigo; ZIP grande recebe erro claro.
+            if (zipErr?.code === 'ZIP_NAO_SUPORTADO' && file.size <= 12 * 1024 * 1024) {
+              const result = await parseUploadedFile(file);
+              const features = convertSicarPropertiesToFeatures(result.properties);
+              if (features.length === 0) throw zipErr;
+              const isDemonstrative = result.info.demonstrativo === true
+                || isDemonstrativeLayerName(file.name)
+                || isDemonstrativeLayerName(result.info.layerName);
+              const newLayer: KmlData = {
+                id: file.name + '_' + Date.now() + '_' + i,
+                name: isDemonstrative ? displayLayerName(baseName) : baseName,
+                visible: true,
+                color: '#eab308',
+                thickness: 'grossa',
+                format: 'zip',
+                demonstrativo: isDemonstrative || undefined,
+                features,
+              };
+              await dbSaveKml(newLayer);
+              appendVectorOrder(newLayer.id);
+              successCount++;
+              if (fileList.length === 1) focusOnLayer(newLayer);
+            } else {
+              throw zipErr;
+            }
+          }
+        } else if (ext === 'gpkg' || ext === 'geojson' || ext === 'json') {
           setVectorUploadStatus(`Carregando banco geoespacial ${ext.toUpperCase()} (${file.name})...`);
           const result = await parseUploadedFile(file);
-          const features = convertSicarPropertiesToFeatures(result.properties);
-
-          if (features.length === 0) {
+          if (result.properties.length === 0) {
             throw new Error(`Nenhuma delimitação de imóvel compatível encontrada no arquivo '${file.name}'.`);
           }
+          const isDemonstrative = result.info.demonstrativo === true
+            || isDemonstrativeLayerName(file.name)
+            || isDemonstrativeLayerName(result.info.layerName);
+          const layerId = file.name + '_' + Date.now() + '_' + i;
+          const layerName = isDemonstrative ? displayLayerName(baseName) : baseName;
 
-          const newLayer: KmlData = {
-            id: file.name + '_' + Date.now() + '_' + i,
-            name: baseName,
-            visible: true,
-            color: '#eab308', // Tactical amber default for CAR boundaries
-            thickness: 'grossa',
-            format: ext === 'gpkg' ? 'gpkg' : ext === 'zip' ? 'zip' : 'geojson',
-            features
-          };
-
-          await dbSaveKml(newLayer);
-          successCount++;
-
-          // Auto center on first loaded feature if single file
-          if (fileList.length === 1 && features.length > 0) {
-            focusOnLayer(newLayer);
+          if (result.properties.length >= 1000) {
+            // Camada grande: mesma forma compacta do shapefile (índice,
+            // desenho só da área visível, persistência enxuta).
+            const data = await compactFromRings(
+              result.properties.map(prop => ({
+                rings: extractRingsFromGeometry(prop.geometry),
+                attr: sicarPropertyToAttrRow(prop),
+              })),
+              { signal: abortController.signal, onProgress: importProgressReporter(file.name) },
+            );
+            const { layer, csvMatched } = await saveCompactVectorLayer({
+              id: layerId,
+              name: layerName,
+              format: ext === 'gpkg' ? 'gpkg' : 'geojson',
+              demonstrativo: isDemonstrative,
+              data,
+            });
+            successCount++;
+            resultMessages.push(
+              `Camada '${displayLayerName(layer.name)}': ${data.featureCount.toLocaleString('pt-BR')} polígonos desenhados no mapa` +
+              (csvMatched > 0
+                ? `, com atributos do CSV associados a ${csvMatched.toLocaleString('pt-BR')} imóveis por cod_imovel.`
+                : '.'),
+            );
+            if (fileList.length === 1) focusOnLayer(layer);
+          } else {
+            const features = convertSicarPropertiesToFeatures(result.properties);
+            if (features.length === 0) {
+              throw new Error(`Nenhuma delimitação de imóvel compatível encontrada no arquivo '${file.name}'.`);
+            }
+            const newLayer: KmlData = {
+              id: layerId,
+              name: layerName,
+              visible: true,
+              color: '#eab308',
+              thickness: 'grossa',
+              format: ext === 'gpkg' ? 'gpkg' : 'geojson',
+              demonstrativo: isDemonstrative || undefined,
+              features,
+            };
+            await dbSaveKml(newLayer);
+            appendVectorOrder(newLayer.id);
+            successCount++;
+            if (fileList.length === 1) focusOnLayer(newLayer);
           }
         } else if (ext === 'csv' || ext === 'txt') {
-          // Allow importing a CSV/TXT list with CAR code and Owner name (e.g., "CAR;PROPRIETARIO")
-          setVectorUploadStatus(`Importando tabela de proprietários (${file.name})...`);
-          const text = await file.text();
-          const importedCount = importCustomOwnersCsv(text);
-          successCount++;
-          showTemporaryStatus(`${importedCount} proprietário(s) vinculados ao CAR a partir de ${file.name}!`);
+          // Tabela CAR (cod_imovel;...): atributos sem geometria, associados
+          // aos polígonos por cod_imovel. Lista simples CAR;PROPRIETARIO
+          // continua entrando como vínculo de titular (comportamento antigo).
+          setVectorUploadStatus(`Lendo tabela (${file.name})...`);
+          try {
+            const parsedCsv = await parseCarCsv(file, file.name, {
+              signal: abortController.signal,
+              onProgress: importProgressReporter(file.name),
+            });
+            const record: CarAttrTableRecord = {
+              id: 'car_csv_' + file.name,
+              fileName: file.name,
+              importedAt: Date.now(),
+              count: parsedCsv.count,
+              attrs: parsedCsv.attrs,
+            };
+            await dbSaveCarAttrTable(record);
+            setCarAttrTables(await dbGetCarAttrTables().catch(() => [record]));
+            const applied = await applyCsvTableToExistingLayers(record);
+            if (applied.matched > 0) {
+              successCount++;
+              resultMessages.push(
+                `Tabela CSV associada aos polígonos: ${applied.matched.toLocaleString('pt-BR')} imóveis atualizados por cod_imovel (${parsedCsv.count.toLocaleString('pt-BR')} linhas lidas). Toque num polígono para ver os dados.`,
+              );
+            } else if (applied.polygonLayers === 0) {
+              resultMessages.push(
+                `Tabela CSV guardada (${parsedCsv.count.toLocaleString('pt-BR')} linhas), mas ela não tem geometria: nada foi desenhado. Importe agora o ZIP shapefile dos polígonos que os atributos serão associados automaticamente por cod_imovel.`,
+              );
+            } else {
+              resultMessages.push(
+                `Tabela CSV guardada (${parsedCsv.count.toLocaleString('pt-BR')} linhas), mas nenhum cod_imovel coincidiu com as camadas de polígonos já importadas. Se importar o shapefile correspondente, a associação será feita automaticamente.`,
+              );
+            }
+          } catch (csvErr: any) {
+            if (csvErr instanceof CsvWithoutCodError) {
+              const text = await file.text();
+              const importedCount = importCustomOwnersCsv(text);
+              if (importedCount === 0) throw csvErr;
+              successCount++;
+              resultMessages.push(`${importedCount} proprietário(s) vinculados ao CAR a partir de ${file.name}!`);
+            } else {
+              throw csvErr;
+            }
+          }
         } else {
-          throw new Error(`Formato .${ext} não suportado. Por favor, envie arquivos .gpkg, .zip, .kml, .gpx ou tabela .csv/.txt.`);
+          throw new Error(`Formato .${ext} não suportado. Por favor, envie arquivos .gpkg, .zip (shapefile), .kml, .gpx, .geojson ou tabela .csv/.txt.`);
+        }
+        } catch (fileErr: any) {
+          if (fileErr instanceof ImportCancelledError || abortController.signal.aborted) {
+            cancelled = true;
+            break;
+          }
+          console.error("Erro na importação de arquivo vetorial:", fileErr);
+          errorMessages.push(`${file.name}: ${fileErr.message || 'Falha ao processar arquivo'}`);
         }
       }
 
-      const updated = await dbGetKmls();
-      setKmlLayers(updated);
-      showTemporaryStatus(`Sucesso! ${successCount} camada(s) vetorial(is) adicionada(s) ao mapa.`);
+      await refreshKmlLayersFromDb();
+      if (cancelled) {
+        showTemporaryStatus('Importação cancelada. Nenhuma camada parcial foi salva.');
+      } else if (errorMessages.length > 0) {
+        showTemporaryStatus(
+          (resultMessages.length > 0 ? resultMessages.join(' ') + ' ' : '') +
+          'Erro: ' + errorMessages.join(' '),
+        );
+      } else if (resultMessages.length > 0) {
+        showTemporaryStatus(resultMessages.join(' '));
+      } else {
+        showTemporaryStatus(`Sucesso! ${successCount} camada(s) vetorial(is) adicionada(s) ao mapa.`);
+      }
     } catch (err: any) {
       console.error("Erro na importação de arquivo vetorial:", err);
       showTemporaryStatus(`Erro: ${err.message || 'Falha ao processar arquivo'}`);
     } finally {
+      vectorImportAbortRef.current = null;
       setIsProcessingVectorFile(false);
       setVectorUploadStatus(null);
+      setVectorUploadProgress(null);
       if (e.target) e.target.value = '';
     }
   };
@@ -3973,27 +4265,50 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
       let addedCount = 0;
       for (const sl of sicarLayers) {
-        const existing = kmlLayers.some(k => k.id === sl.id || k.name === (sl.layerName || sl.fileName));
+        const existing = kmlLayers.some(k => k.id === sl.id
+          || k.name === (sl.layerName || sl.fileName)
+          || k.name === displayLayerName(sl.layerName || sl.fileName));
         if (existing) continue;
 
-        const features = convertSicarPropertiesToFeatures(sl.properties);
-        if (features.length > 0) {
-          const newLayer: KmlData = {
-            id: sl.id || (sl.layerName + '_' + Date.now()),
-            name: sl.layerName || sl.fileName.replace(/\.[^/.]+$/, ""),
-            visible: true,
-            color: '#eab308',
-            thickness: 'grossa',
-            format: sl.fileName.toLowerCase().endsWith('.gpkg') ? 'gpkg' : 'zip',
-            features
-          };
-          await dbSaveKml(newLayer);
+        if (sl.properties.length > 0) {
+          const isDemonstrative = (sl as any).demonstrativo === true
+            || isDemonstrativeLayerName(sl.layerName)
+            || isDemonstrativeLayerName(sl.fileName)
+            || isDemonstrativeLayerName(sl.id);
+          const rawLayerName = sl.layerName || sl.fileName.replace(/\.[^/.]+$/, "");
+          const layerId = sl.id || (sl.layerName + '_' + Date.now());
+          const layerName = isDemonstrative ? displayLayerName(rawLayerName) : rawLayerName;
+          const format = sl.fileName.toLowerCase().endsWith('.gpkg') ? 'gpkg' : 'zip';
+          if (sl.properties.length >= 1000) {
+            const data = await compactFromRings(sl.properties.map(prop => ({
+              rings: extractRingsFromGeometry(prop.geometry),
+              attr: sicarPropertyToAttrRow(prop),
+            })));
+            await saveCompactVectorLayer({
+              id: layerId, name: layerName, format,
+              demonstrativo: isDemonstrative, data,
+            });
+          } else {
+            const features = convertSicarPropertiesToFeatures(sl.properties);
+            if (features.length === 0) continue;
+            const newLayer: KmlData = {
+              id: layerId,
+              name: layerName,
+              visible: true,
+              color: '#eab308',
+              thickness: 'grossa',
+              format,
+              demonstrativo: isDemonstrative || undefined,
+              features
+            };
+            await dbSaveKml(newLayer);
+            appendVectorOrder(newLayer.id);
+          }
           addedCount++;
         }
       }
 
-      const updated = await dbGetKmls();
-      setKmlLayers(updated);
+      const updated = await refreshKmlLayersFromDb();
 
       if (addedCount > 0) {
         showTemporaryStatus(`${addedCount} camada(s) do CAR sincronizada(s) para o mapa!`);
@@ -4015,25 +4330,26 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   // --- LOAD DEMONSTRATIVE ACRE CAR BASE ---
   const handleLoadDemoAcre = async () => {
     setIsProcessingVectorFile(true);
-    setVectorUploadStatus("Carregando base demonstrativa do Acre (CAR SEMA)...");
+    setVectorUploadStatus("Carregando base DEMONSTRATIVA do Acre (exemplo sintético, NÃO OFICIAL)...");
     try {
       const demo = getPreloadedAcreBase();
       const features = convertSicarPropertiesToFeatures(demo.properties);
       const newLayer: KmlData = {
         id: 'demo_acre_car_' + Date.now(),
-        name: 'CAR_SEMA_Acre_Demonstrativo',
+        name: displayLayerName(demo.info.layerName),
         visible: true,
         color: '#eab308', // Amber gold
         thickness: 'grossa',
         format: 'zip',
+        demonstrativo: true,
         features
       };
       await dbSaveKml(newLayer);
-      const updated = await dbGetKmls();
-      setKmlLayers(updated);
+      appendVectorOrder(newLayer.id);
+      await refreshKmlLayersFromDb();
       setCenter({ lat: -8.607189, lng: -69.788186 });
       setZoom(13.5);
-      showTemporaryStatus(`Base do Acre carregada com sucesso! (${features.length} delimitações do CAR)`);
+      showTemporaryStatus(`⚠️ Base DEMONSTRATIVA (NÃO OFICIAL) carregada: ${features.length} delimitações de exemplo sintético. Não usar para fiscalização.`);
     } catch (err: any) {
       showTemporaryStatus(`Erro ao carregar base: ${err.message || err}`);
     } finally {
@@ -4053,9 +4369,136 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   const removeKml = async (id: string, name: string) => {
     await dbDeleteKml(id);
-    const kmls = await dbGetKmls();
-    setKmlLayers(kmls);
-    showTemporaryStatus(`Camada vetorial "${name}" excluída.`);
+    // Camada compacta: apaga também geometria/atributos guardados.
+    await dbDeleteCompactLayer(id).catch(() => {});
+    compactRuntimesRef.current.delete(id);
+    try {
+      const order = JSON.parse(localStorage.getItem('president_vector_order') || '[]') as string[];
+      localStorage.setItem('president_vector_order', JSON.stringify(order.filter(o => o !== id)));
+    } catch (e) {}
+    await refreshKmlLayersFromDb();
+    showTemporaryStatus(`Camada vetorial "${displayLayerName(name)}" excluída.`);
+  };
+
+  const changeKmlOpacity = async (id: string, opacity: number) => {
+    const updated = kmlLayers.map(k => {
+      if (k.id === id) {
+        dbSaveKml({ ...k, opacity });
+        return { ...k, opacity };
+      }
+      return k;
+    });
+    setKmlLayers(updated);
+  };
+
+  // Subir/Descer na sobreposição (última da lista desenha por cima).
+  const moveVectorLayer = (index: number, direction: 'up' | 'down') => {
+    const target = direction === 'up' ? index + 1 : index - 1;
+    if (index < 0 || index >= kmlLayers.length || target < 0 || target >= kmlLayers.length) return;
+    const reordered = [...kmlLayers];
+    const [moved] = reordered.splice(index, 1);
+    reordered.splice(target, 0, moved);
+    setKmlLayers(reordered);
+    try {
+      localStorage.setItem('president_vector_order', JSON.stringify(reordered.map(k => k.id)));
+    } catch (e) {}
+    triggerRedraw();
+    showTemporaryStatus(
+      `Camada "${displayLayerName(moved.name)}" ${direction === 'up' ? 'subiu (mais por cima)' : 'desceu (mais para trás)'} na sobreposição.`,
+    );
+  };
+
+  // Compartilhar camada vetorial: KML quando a camada é exportável no
+  // celular; camada gigante compartilha resumo (gerar KML de dezenas de
+  // milhares de polígonos travaria/estouraria o compartilhamento).
+  const shareVectorLayer = async (layer: KmlData) => {
+    const count = layerFeatureCount(layer);
+    const escapeXml = (v: string) => v
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const demonstrativeWarning = (layer.demonstrativo === true
+      || isDemonstrativeLayerName(layer.name) || isDemonstrativeLayerName(layer.id))
+      ? '\n\n⚠️ ATENÇÃO: base DEMONSTRATIVA — NÃO OFICIAL (dados sintéticos de exemplo). Não usar para fiscalização.'
+      : '';
+
+    if (count > 3000) {
+      const bbox = layer.compact?.bbox;
+      const shareText = `Aplicações BPA - Camada Vetorial\n\nNome: ${displayLayerName(layer.name)}\nFormato: ${(layer.format || 'vetorial').toUpperCase()}\nFeições: ${count.toLocaleString('pt-BR')} polígonos` +
+        (bbox ? `\nÁrea: lng ${bbox[0].toFixed(4)} a ${bbox[2].toFixed(4)}, lat ${bbox[1].toFixed(4)} a ${bbox[3].toFixed(4)}` : '') +
+        (layer.compact?.csvMatched ? `\nAtributos CSV associados: ${layer.compact.csvMatched.toLocaleString('pt-BR')} imóveis` : '') +
+        `\n\nCamada grande demais para exportar em KML pelo celular; compartilhe o arquivo original (ZIP/CSV) para importar em outro aparelho.${demonstrativeWarning}`;
+      try {
+        if (navigator.share) {
+          await navigator.share({ title: `Aplicações BPA - ${displayLayerName(layer.name)}`, text: shareText });
+          showTemporaryStatus('Opções de compartilhamento abertas!');
+        } else {
+          await navigator.clipboard.writeText(shareText);
+          showTemporaryStatus('Resumo da camada copiado para a área de transferência.');
+        }
+      } catch (e: any) {
+        if (e?.name !== 'AbortError') showTemporaryStatus('Compartilhamento cancelado.');
+      }
+      return;
+    }
+
+    const placemarks: string[] = [];
+    const pushPlacemark = (
+      name: string,
+      description: string,
+      rings: Array<Array<{ lat: number; lng: number }>>,
+    ) => {
+      if (rings.length === 0) return;
+      const polygons = rings.map(ring =>
+        `<Polygon><outerBoundaryIs><LinearRing><coordinates>${ring.map(pt => `${pt.lng},${pt.lat},0`).join(' ')}</coordinates></LinearRing></outerBoundaryIs></Polygon>`,
+      ).join('');
+      placemarks.push(
+        `<Placemark><name>${escapeXml(name)}</name>` +
+        (description ? `<description>${escapeXml(description)}</description>` : '') +
+        (rings.length > 1 ? `<MultiGeometry>${polygons}</MultiGeometry>` : polygons) +
+        `</Placemark>`,
+      );
+    };
+
+    if (layer.compact) {
+      const runtime = compactRuntimesRef.current.get(layer.id);
+      if (!runtime) {
+        showTemporaryStatus('Camada ainda carregando; tente compartilhar em instantes.');
+        return;
+      }
+      for (let i = 0; i < runtime.data.featureCount; i++) {
+        const row = attrRowAt(runtime.data.attrs, i);
+        const display = attrDisplay(row);
+        const descLines = [
+          display.numCar ? `Nº CAR: ${display.numCar}` : '',
+          display.municipio ? `Município: ${display.municipio}` : '',
+          display.areaHa ? `Área: ${display.areaHa}` : '',
+          display.situacao ? `Situação: ${display.situacao}` : '',
+          display.proprietario ? `Titular: ${display.proprietario}` : '',
+        ].filter(Boolean).join('\n');
+        pushPlacemark(
+          display.numCar || row.nomeImovel || `Imóvel Rural #${i + 1}`,
+          descLines + demonstrativeWarning,
+          runtime.featureRings(i),
+        );
+      }
+    } else {
+      for (const feat of layer.features) {
+        const rings = (feat.rings && feat.rings.length > 0) ? feat.rings : [feat.coordinates];
+        pushPlacemark(feat.name, demonstrativeWarning.trim(), rings);
+      }
+    }
+
+    const kml = `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2">\n  <Document>\n    <name>${escapeXml(displayLayerName(layer.name))}</name>\n    ${placemarks.join('\n    ')}\n  </Document>\n</kml>`;
+    await triggerKmlShareOrDownload(
+      kml,
+      `${displayLayerName(layer.name).replace(/[^\w-]+/g, '_')}.kml`,
+      displayLayerName(layer.name),
+    );
+  };
+
+  const removeCarAttrTable = async (id: string, fileName: string) => {
+    await dbDeleteCarAttrTable(id).catch(() => {});
+    setCarAttrTables(await dbGetCarAttrTables().catch(() => []));
+    showTemporaryStatus(`Tabela CSV "${fileName}" excluída. Os atributos já associados aos polígonos permanecem na camada.`);
   };
 
   const toggleKmlVisible = async (id: string) => {
@@ -4091,6 +4534,13 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     });
     setKmlLayers(updated);
   };
+
+  // Permanent warning seals shown over the map (simulation / demonstrative
+  // base / manually positioned map must never look like operational data).
+  const hasActiveDemonstrativeLayer = kmlLayers.some(k => k.visible
+    && (k.demonstrativo === true || isDemonstrativeLayerName(k.name) || isDemonstrativeLayerName(k.id)));
+  const hasActiveManualMap = importedMaps.some(m => activeMapIds.includes(m.id)
+    && (m.manualPositioning === true || m.georeferenced === false));
 
   // Convert decimal coordinates of the fixed crosshair target center point to DMS text
   const dmsLat = decimalToDMS(center.lat, 'lat');
@@ -4138,46 +4588,52 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           id="pm-gis-canvas"
         />
 
-        {/* Central tactical reticle marking the coordinate displayed at the bottom of the screen */}
-        {showTargetReticle && (
-          <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none flex items-center justify-center z-20">
-            {/* Crisp, small, high-contrast classic GIS reticle (blue/white double-stroke) */}
-            <svg 
-              width="24" 
-              height="24" 
-              viewBox="0 0 100 100" 
-              className="drop-shadow-[0_1.5px_2px_rgba(0,0,0,0.65)] select-none"
-            >
-              {/* Core central blue dot with neat white border */}
-              <circle cx="50" cy="50" r="10" fill="#3b82f6" stroke="white" strokeWidth="3" />
-              
-              {/* Outer precise target ring (small) */}
-              <circle cx="50" cy="50" r="32" stroke="#3b82f6" strokeWidth="5" fill="none" />
-              <circle cx="50" cy="50" r="32" stroke="white" strokeWidth="1.8" fill="none" />
-
-              {/* Precision crosshair tick lines */}
-              <line x1="50" y1="8" x2="50" y2="24" stroke="#3b82f6" strokeWidth="5" strokeLinecap="round" />
-              <line x1="50" y1="8" x2="50" y2="24" stroke="white" strokeWidth="1.8" strokeLinecap="round" />
-              <line x1="50" y1="76" x2="50" y2="92" stroke="#3b82f6" strokeWidth="5" strokeLinecap="round" />
-              <line x1="50" y1="76" x2="50" y2="92" stroke="white" strokeWidth="1.8" strokeLinecap="round" />
-              <line x1="8" y1="50" x2="24" y2="50" stroke="#3b82f6" strokeWidth="5" strokeLinecap="round" />
-              <line x1="8" y1="50" x2="24" y2="50" stroke="white" strokeWidth="1.8" strokeLinecap="round" />
-              <line x1="76" y1="50" x2="92" y2="50" stroke="#3b82f6" strokeWidth="5" strokeLinecap="round" />
-              <line x1="76" y1="50" x2="92" y2="50" stroke="white" strokeWidth="1.8" strokeLinecap="round" />
-            </svg>
+        {/* Permanent warning seals (not inside any panel) */}
+        {(hasActiveDemonstrativeLayer || hasActiveManualMap) && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 flex flex-col items-center gap-1 pointer-events-none max-w-[92vw]">
+            {hasActiveDemonstrativeLayer && (
+              <div className="bg-amber-500/95 border border-amber-200 text-zinc-950 text-center rounded-lg px-3 py-1.5 shadow-2xl">
+                <div className="font-sans text-[11px] font-black uppercase tracking-wider leading-tight">⚠️ Base CAR DEMONSTRATIVA — NÃO OFICIAL</div>
+                <div className="font-mono text-[8px] font-bold uppercase tracking-wider leading-tight">Dados sintéticos de exemplo • Não usar para fiscalização</div>
+              </div>
+            )}
+            {hasActiveManualMap && (
+              <div className="bg-orange-600/95 border border-orange-300 text-white text-center rounded-lg px-3 py-1.5 shadow-2xl">
+                <div className="font-sans text-[11px] font-black uppercase tracking-wider leading-tight">⚠️ Mapa sem georreferenciamento</div>
+                <div className="font-mono text-[8px] font-bold uppercase tracking-wider leading-tight">Posicionado manualmente • Local estimado</div>
+              </div>
+            )}
           </div>
         )}
 
+        {/* Mira central menor, fina e discreta, sempre exibida: marca a
+            coordenada mostrada no campo MIRA embaixo. */}
+        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none flex items-center justify-center z-20">
+          <svg width="18" height="18" viewBox="0 0 100 100" className="drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.55)] select-none">
+            <circle cx="50" cy="50" r="5" fill="#0e9f6e" stroke="white" strokeWidth="2.5" />
+            <circle cx="50" cy="50" r="26" stroke="white" strokeWidth="4" fill="none" opacity="0.85" />
+            <circle cx="50" cy="50" r="26" stroke="#14707f" strokeWidth="2" fill="none" />
+            <line x1="50" y1="6" x2="50" y2="18" stroke="white" strokeWidth="4" strokeLinecap="round" opacity="0.85" />
+            <line x1="50" y1="6" x2="50" y2="18" stroke="#14707f" strokeWidth="2" strokeLinecap="round" />
+            <line x1="50" y1="82" x2="50" y2="94" stroke="white" strokeWidth="4" strokeLinecap="round" opacity="0.85" />
+            <line x1="50" y1="82" x2="50" y2="94" stroke="#14707f" strokeWidth="2" strokeLinecap="round" />
+            <line x1="6" y1="50" x2="18" y2="50" stroke="white" strokeWidth="4" strokeLinecap="round" opacity="0.85" />
+            <line x1="6" y1="50" x2="18" y2="50" stroke="#14707f" strokeWidth="2" strokeLinecap="round" />
+            <line x1="82" y1="50" x2="94" y2="50" stroke="white" strokeWidth="4" strokeLinecap="round" opacity="0.85" />
+            <line x1="82" y1="50" x2="94" y2="50" stroke="#14707f" strokeWidth="2" strokeLinecap="round" />
+          </svg>
+        </div>
+
         {/* 3. COMPACT RIGHT FLOATING DOCK + MAIN MENU BUTTON */}
         <div 
-          className={`absolute right-3 ${measuringMode === 'add_point' ? 'top-3' : 'bottom-[calc(2.75rem+env(safe-area-inset-bottom,0px))]'} z-30 flex flex-col items-end gap-2`}
+          className="absolute right-3 bottom-[calc(2.75rem+env(safe-area-inset-bottom,0px))] z-30 flex flex-col items-end gap-2"
           onMouseDown={e => e.stopPropagation()}
           onMouseUp={e => e.stopPropagation()}
           onTouchStart={e => e.stopPropagation()}
           onTouchEnd={e => e.stopPropagation()}
           onClick={e => e.stopPropagation()}
         >
-          {/* Main Menu Button (positioned above zoom controls) */}
+          {/* Botão de Menu */}
           <button
             type="button"
             onClick={() => setIsMenuOpen(true)}
@@ -4221,46 +4677,16 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
             )}
           </button>
 
-          {/* Compact Joined Zoom, GPS & Reticle Capsule */}
-          <div className="flex flex-col bg-military-800/95 border border-military-700/80 rounded-2xl shadow-xl backdrop-blur-md overflow-hidden divide-y divide-military-700/70">
-            <button 
-              onClick={() => setZoom(prev => Math.min(100.0, prev + 1))}
-              className="w-10 h-9 hover:bg-military-700 hover:text-blue-400 transition-colors text-military-200 flex items-center justify-center cursor-pointer"
-              title="Aumentar Zoom"
-              id="btn-zoom-in"
-            >
-              <Plus className="w-4 h-4" />
-            </button>
-
-            <button 
-              onClick={() => setZoom(prev => Math.max(1.0, prev - 1))}
-              className="w-10 h-9 hover:bg-military-700 hover:text-blue-400 transition-colors text-military-200 flex items-center justify-center cursor-pointer"
-              title="Diminuir Zoom"
-              id="btn-zoom-out"
-            >
-              <Minus className="w-4 h-4" />
-            </button>
-
-            <button 
-              onClick={centerOnGps}
-              className="w-10 h-9 hover:bg-military-700 text-blue-500 hover:text-blue-400 transition-colors flex items-center justify-center cursor-pointer"
-              title="Minha Localização do Telefone"
-              id="btn-gps-pm"
-            >
-              <MapPin className="w-4 h-4" />
-            </button>
-
-            <button 
-              onClick={() => setShowTargetReticle(prev => !prev)}
-              className={`w-10 h-9 hover:bg-military-700 transition-colors flex items-center justify-center cursor-pointer ${
-                showTargetReticle ? 'text-blue-500 hover:text-blue-400' : 'text-military-400 hover:text-military-200'
-              }`}
-              title={showTargetReticle ? 'Ocultar Mira Central' : 'Exibir Mira Central'}
-              id="btn-reticle-pm"
-            >
-              <Crosshair className="w-4 h-4" />
-            </button>
-          </div>
+          {/* Dock só com Menu (acima) e ícone de localização atual.
+              Zoom só por pinça/gesto; mira sempre exibida. */}
+          <button
+            onClick={centerOnGps}
+            className="w-10 h-10 rounded-2xl bg-military-800/95 border border-military-750 text-[#14707f] hover:bg-military-850 shadow-xl backdrop-blur-md flex items-center justify-center transition-all cursor-pointer"
+            title="Minha Localização do Telefone"
+            id="btn-gps-pm"
+          >
+            <Navigation className="w-4 h-4" />
+          </button>
         </div>
 
         {/* 4. DMS FIXED COORDINATE READOUT */}
@@ -4274,7 +4700,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         >
           <button 
             onClick={copyCoordinates}
-            className="bg-military-800/95 border border-military-700 hover:border-blue-500 hover:bg-military-700/95 px-3 py-1.5 rounded-full transition-all shadow-lg flex items-center gap-2 backdrop-blur-md whitespace-nowrap cursor-pointer"
+            className="bg-military-800/95 border border-military-700 hover:border-sky-600 hover:bg-military-700/95 px-3 py-1.5 rounded-full transition-all shadow-lg flex items-center gap-2 backdrop-blur-md whitespace-nowrap cursor-pointer"
             id="btn-coords-readout"
             title="Clique para Copiar Coordenadas"
           >
@@ -4290,10 +4716,10 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           </button>
         </div>
 
-        {/* Transient Notifications Banner */}
-        {statusMessage && (
-          <div 
-            className={`absolute ${(measuringMode === 'measure_distance' || measuringMode === 'measure_area') ? 'top-40' : 'top-14'} left-4 right-4 max-w-md mx-auto z-40 bg-zinc-900/95 text-white text-[11px] font-mono border border-blue-500/50 py-2 px-3 rounded-lg shadow-2xl text-center backdrop-blur-md transition-all`}
+        {/* Confirmação curta e discreta (sem balão de "modo ativo") */}
+        {statusMessage && measuringMode === 'none' && (
+          <div
+            className="absolute bottom-[calc(3.25rem+env(safe-area-inset-bottom,0px))] left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-sm z-40 bg-[#123c4d]/95 text-white text-[11px] font-mono border border-white/20 py-2 px-3 rounded-2xl shadow-2xl text-center backdrop-blur-md"
             onMouseDown={e => e.stopPropagation()}
             onMouseUp={e => e.stopPropagation()}
             onTouchStart={e => e.stopPropagation()}
@@ -4307,7 +4733,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         {/* Mini Copy Clipboard toast notification */}
         {copiedText && (
           <div 
-            className="absolute bottom-28 left-1/2 -translate-x-1/2 z-40 bg-blue-600 font-mono text-xs font-semibold px-4 py-1.5 rounded-full shadow-lg text-white"
+            className="absolute bottom-28 left-1/2 -translate-x-1/2 z-40 bg-[#14707f] font-mono text-xs font-semibold px-4 py-1.5 rounded-full shadow-lg text-white"
             onMouseDown={e => e.stopPropagation()}
             onMouseUp={e => e.stopPropagation()}
             onTouchStart={e => e.stopPropagation()}
@@ -4383,7 +4809,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                       navigator.clipboard.writeText(text);
                       showTemporaryStatus("Coordenadas copiadas para área de transferência!");
                     }}
-                    className="w-full flex items-center justify-center gap-1.5 py-2 px-2.5 rounded bg-blue-600 hover:bg-blue-500 text-[10px] font-mono text-white font-extrabold uppercase tracking-widest transition-all"
+                    className="w-full flex items-center justify-center gap-1.5 py-2 px-2.5 rounded bg-[#14707f] hover:bg-[#14707f] text-[10px] font-mono text-white font-extrabold uppercase tracking-widest transition-all"
                   >
                     Copiar Coordenadas
                   </button>
@@ -4665,7 +5091,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                             setIsCarDetailsModalOpen(false);
                             showTemporaryStatus("Mapa centralizado no imóvel.");
                           }}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 border border-blue-700 text-white font-mono text-xs font-bold uppercase transition-all shadow-xs cursor-pointer"
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#14707f] hover:bg-[#123c4d] border border-blue-700 text-white font-mono text-xs font-bold uppercase transition-all shadow-xs cursor-pointer"
                           title="Centralizar no Mapa e fechar modal"
                         >
                           <Crosshair className="w-3.5 h-3.5" />
@@ -5053,7 +5479,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                           navigator.clipboard.writeText(copyText);
                           showTemporaryStatus("Todos os dados do CAR foram copiados com sucesso!");
                         }}
-                        className="flex-1 flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-xs sm:text-sm font-mono text-white font-extrabold uppercase tracking-wider transition-all shadow-md active:scale-95 cursor-pointer"
+                        className="flex-1 flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#14707f] hover:bg-[#123c4d] text-xs sm:text-sm font-mono text-white font-extrabold uppercase tracking-wider transition-all shadow-md active:scale-95 cursor-pointer"
                       >
                         <Copy className="w-4 h-4" />
                         <span>Copiar Todos os Dados</span>
@@ -5141,7 +5567,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                 <div className="flex flex-col gap-2 text-[10px] font-mono select-all">
                   <div className="flex flex-col gap-0.5">
                     <span className="text-[7.5px] text-military-400 uppercase font-black tracking-wider">Distância Total</span>
-                    <div className="bg-military-950/70 px-2.5 py-1.5 rounded-lg text-blue-400 border border-military-800/80 text-xs font-black font-mono">
+                    <div className="bg-military-950/70 px-2.5 py-1.5 rounded-lg text-sky-700 border border-military-800/80 text-xs font-black font-mono">
                       {selectedDistance.distance.toFixed(3)} km
                     </div>
                   </div>
@@ -5169,7 +5595,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                       navigator.clipboard.writeText(text);
                       showTemporaryStatus("Informações de trajeto copiadas!");
                     }}
-                    className="w-full flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-[10px] font-mono text-white font-extrabold uppercase tracking-widest transition-all"
+                    className="w-full flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl bg-[#14707f] hover:bg-[#14707f] text-[10px] font-mono text-white font-extrabold uppercase tracking-widest transition-all"
                   >
                     Copiar Dados
                   </button>
@@ -5232,7 +5658,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                 <div className="flex flex-col gap-2 text-[10px] font-mono select-all">
                   <div className="flex flex-col gap-0.5">
                     <span className="text-[7.5px] text-military-400 uppercase font-black tracking-wider">Área Calculada</span>
-                    <div className="bg-military-950/70 px-2.5 py-1.5 rounded-lg text-blue-400 border border-military-800/80 text-xs font-black font-mono">
+                    <div className="bg-military-950/70 px-2.5 py-1.5 rounded-lg text-sky-700 border border-military-800/80 text-xs font-black font-mono">
                       {selectedArea.area.toFixed(2)} ha
                     </div>
                   </div>
@@ -5260,7 +5686,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                       navigator.clipboard.writeText(text);
                       showTemporaryStatus("Informações de área copiadas!");
                     }}
-                    className="w-full flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-[10px] font-mono text-white font-extrabold uppercase tracking-widest transition-all"
+                    className="w-full flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl bg-[#14707f] hover:bg-[#14707f] text-[10px] font-mono text-white font-extrabold uppercase tracking-widest transition-all"
                   >
                     Copiar Dados
                   </button>
@@ -5270,10 +5696,10 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           );
         })()}
 
-        {/* 4e. MEASURING OVERLAY FLOATING STATS CONTROL CARD - PARTE SUPERIOR DA TELA */}
+        {/* Painel de medição compacto na parte inferior (cobre o campo MIRA) */}
         {(measuringMode === 'measure_distance' || measuringMode === 'measure_area') && (
           <div 
-            className="absolute top-3 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-md z-40 bg-military-900/98 border border-blue-500/60 p-3 rounded-xl text-white font-mono backdrop-blur-md shadow-2xl flex flex-col gap-2 animate-fadeIn"
+            className="absolute left-3 right-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom,0px))] z-40 bg-military-800/98 border border-military-750 p-2.5 px-3 rounded-3xl text-military-100 font-mono backdrop-blur-md shadow-2xl flex flex-col gap-1.5"
             onMouseDown={e => e.stopPropagation()}
             onMouseUp={e => e.stopPropagation()}
             onTouchStart={e => e.stopPropagation()}
@@ -5281,7 +5707,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
             onClick={e => e.stopPropagation()}
           >
             <div className="flex items-center justify-between border-b border-military-700/60 pb-1.5">
-              <span className="text-[10px] uppercase font-black tracking-wider text-blue-400 flex items-center gap-1.5">
+              <span className="text-[10px] uppercase font-black tracking-wider text-sky-700 flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-full bg-blue-400 animate-pulse" />
                 {measuringMode === 'measure_distance' ? 'MODO DE MEDIÇÃO : DISTÂNCIA' : 'MODO DE MEDIÇÃO : ÁREA (HA)'}
               </span>
@@ -5308,7 +5734,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
               
               <div className="flex flex-col text-right justify-center">
                 <span className="text-[10px] text-military-300 uppercase tracking-widest font-black">Resultado Total</span>
-                <span className="font-extrabold text-emerald-400 text-2xl tracking-tight leading-tight mt-0.5 drop-shadow-md">
+                <span className="font-extrabold text-emerald-600 text-lg tracking-tight leading-tight">
                   {measuringMode === 'measure_distance' ? (() => {
                     let total = 0;
                     for (let i = 1; i < measurePoints.length; i++) {
@@ -5334,11 +5760,8 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
               </div>
             </div>
 
-            <p className="text-[8.5px] text-military-400 text-center uppercase tracking-wide">
-              Clique em múltiplos pontos na tela do mapa para desenhar o trajeto.
-            </p>
 
-            <div className="flex justify-center gap-4 mt-2">
+            <div className="flex justify-center gap-3">
               <button
                 onClick={() => {
                   if (measuringMode === 'measure_distance') {
@@ -5357,11 +5780,11 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                     }
                   }
                 }}
-                className="w-11 h-9 flex items-center justify-center rounded-xl bg-military-800 hover:bg-military-750 border border-military-600 text-military-100 transition-all active:scale-95 shadow-sm cursor-pointer"
+                className="flex-1 h-9 flex items-center justify-center gap-1.5 rounded-full bg-military-900 hover:bg-military-850 border border-military-750 text-military-300 text-[10px] font-black uppercase tracking-wider transition-all active:scale-95 cursor-pointer"
                 title="Desfazer Último Ponto"
                 type="button"
               >
-                <RotateCcw className="w-4 h-4" />
+                <RotateCcw className="w-4 h-4" /> Desfazer
               </button>
               
               <button
@@ -5418,11 +5841,11 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                     showTemporaryStatus("Medição de área salva!");
                   }
                 }}
-                className="w-11 h-9 flex items-center justify-center rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white transition-all active:scale-95 shadow-sm cursor-pointer"
+                className="flex-1 h-9 flex items-center justify-center gap-1.5 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-black uppercase tracking-wider transition-all active:scale-95 cursor-pointer"
                 title="Salvar Medição"
                 type="button"
               >
-                <Save className="w-4 h-4" />
+                <Save className="w-4 h-4" /> Salvar
               </button>
 
               <button
@@ -5431,11 +5854,11 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                   setMeasurePoints([]);
                   setAreaPoints([]);
                 }}
-                className="w-11 h-9 flex items-center justify-center rounded-xl bg-blue-600 hover:bg-blue-500 text-white transition-all active:scale-95 shadow-sm cursor-pointer"
+                className="flex-1 h-9 flex items-center justify-center gap-1.5 rounded-full bg-[#14707f] hover:bg-[#123c4d] text-white text-[10px] font-black uppercase tracking-wider transition-all active:scale-95 cursor-pointer"
                 title="Concluir Medição"
                 type="button"
               >
-                <Check className="w-4 h-4" />
+                <Check className="w-4 h-4" /> Concluir
               </button>
             </div>
           </div>
@@ -5444,7 +5867,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         {/* 4f. ADICIONAR PONTO BOTTOM COORD PANEL */}
         {measuringMode === 'add_point' && (
           <div 
-            className="absolute left-4 right-4 bottom-4 z-40 bg-military-900/98 border border-military-700 p-2.5 px-3 rounded-xl text-white font-sans backdrop-blur-md shadow-xl flex flex-col gap-2"
+            className="absolute left-3 right-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom,0px))] z-40 bg-military-800/98 border border-military-750 p-2.5 px-3 rounded-3xl text-military-100 font-sans backdrop-blur-md shadow-2xl flex flex-col gap-1.5"
             onMouseDown={e => e.stopPropagation()}
             onMouseUp={e => e.stopPropagation()}
             onTouchStart={e => e.stopPropagation()}
@@ -5455,7 +5878,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
             {/* Header section with instructions according to Screenshot 2 */}
             <div className="flex items-center justify-between border-b border-military-800 pb-1.5">
               <div className="flex items-center gap-1.5">
-                <Navigation className="w-3 h-3 text-blue-400 rotate-45 shrink-0" />
+                <Navigation className="w-3 h-3 text-sky-700 rotate-45 shrink-0" />
                 <span className="text-[8.5px] font-black tracking-wider uppercase text-military-100">
                   {editingPointId ? (savedPoints.find(p => p.id === editingPointId)?.isTrack ? 'EDITAR TRILHA GPS' : 'EDITAR MARCADOR') : 'REGISTRAR MARCADOR'}
                 </span>
@@ -5466,7 +5889,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                   setEditingPointId(null);
                   setPointName('');
                 }}
-                className="p-0.5 rounded bg-military-850 hover:bg-military-800 border border-military-750 text-military-400 hover:text-white transition-colors"
+                className="p-0.5 rounded bg-military-900 hover:bg-military-850 border border-military-750 text-military-400 transition-colors"
                 title="Fechar Panel"
               >
                 <X className="w-3 h-3" />
@@ -5481,7 +5904,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                   placeholder="Nome do Ponto"
                   value={pointName}
                   onChange={(e) => setPointName(e.target.value)}
-                  className="w-full pl-2.5 pr-8 py-1.5 rounded-lg bg-military-950 border border-military-800 hover:border-military-700 focus:border-blue-500 text-[10.5px] font-mono placeholder-military-450 text-military-100 uppercase tracking-wide focus:outline-none transition-all"
+                  className="w-full pl-2.5 pr-8 py-1.5 rounded-lg bg-military-950 border border-military-800 hover:border-military-700 focus:border-sky-600 text-[10.5px] font-mono placeholder-military-450 text-military-100 uppercase tracking-wide focus:outline-none transition-all"
                 />
                 {pointName && (
                   <button
@@ -5561,13 +5984,13 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                 <div className="grid grid-cols-2 bg-military-950 border border-military-850 rounded-lg p-0.5 text-center font-mono text-[8px] font-black uppercase">
                   <button
                     onClick={() => setPointFormat('DMS')}
-                    className={`py-0.5 rounded transition-all ${pointFormat === 'DMS' ? 'bg-military-800 border border-military-700 text-blue-400 font-extrabold' : 'text-military-400 hover:text-military-205'}`}
+                    className={`py-0.5 rounded transition-all ${pointFormat === 'DMS' ? 'bg-military-800 border border-military-700 text-sky-700 font-extrabold' : 'text-military-400 hover:text-military-205'}`}
                   >
                     G.M.S
                   </button>
                   <button
                     onClick={() => setPointFormat('DEC')}
-                    className={`py-0.5 rounded transition-all ${pointFormat === 'DEC' ? 'bg-military-800 border border-military-700 text-blue-400 font-extrabold' : 'text-military-400 hover:text-military-205'}`}
+                    className={`py-0.5 rounded transition-all ${pointFormat === 'DEC' ? 'bg-military-800 border border-military-700 text-sky-700 font-extrabold' : 'text-military-400 hover:text-military-205'}`}
                   >
                     DECIMAL
                   </button>
@@ -5622,7 +6045,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                             setLatH(nextH);
                             updateCenterFromDMS(latD, latM, latS, nextH, lngD, lngM, lngS, lngH);
                           }}
-                          className="w-full bg-military-950 border border-blue-500/40 text-center rounded p-1 text-blue-400 font-extrabold hover:bg-military-850 transition-colors uppercase"
+                          className="w-full bg-military-950 border border-sky-600/40 text-center rounded p-1 text-sky-700 font-extrabold hover:bg-military-850 transition-colors uppercase"
                         >
                           {latH}
                         </button>
@@ -5675,7 +6098,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                             setLngH(nextH);
                             updateCenterFromDMS(latD, latM, latS, latH, lngD, lngM, lngS, nextH);
                           }}
-                          className="w-full bg-military-950 border border-blue-500/40 text-center rounded p-1 text-blue-400 font-extrabold hover:bg-military-850 transition-colors uppercase"
+                          className="w-full bg-military-950 border border-sky-600/40 text-center rounded p-1 text-sky-700 font-extrabold hover:bg-military-850 transition-colors uppercase"
                         >
                           {lngH}
                         </button>
@@ -5697,7 +6120,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                             setCenter(prev => ({ ...prev, lat: parsed }));
                           }
                         }}
-                        className="flex-grow bg-military-950 border border-military-850 p-1.5 rounded text-military-100 font-mono text-center focus:outline-none focus:border-blue-500/60"
+                        className="flex-grow bg-military-950 border border-military-850 p-1.5 rounded text-military-100 font-mono text-center focus:outline-none focus:border-sky-600/60"
                         placeholder="Ex: -9.043120"
                       />
                     </div>
@@ -5714,7 +6137,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                             setCenter(prev => ({ ...prev, lng: parsed }));
                           }
                         }}
-                        className="flex-grow bg-military-950 border border-military-850 p-1.5 rounded text-military-100 font-mono text-center focus:outline-none focus:border-blue-500/60"
+                        className="flex-grow bg-military-950 border border-military-850 p-1.5 rounded text-military-100 font-mono text-center focus:outline-none focus:border-sky-600/60"
                         placeholder="Ex: -68.655810"
                       />
                     </div>
@@ -5747,7 +6170,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         <div className="grid grid-cols-4 border-b border-military-700 bg-military-800 text-center font-mono">
           <button
             onClick={() => setActiveTab('ferramentas')}
-            className={`py-2 text-xs font-black uppercase transition-all flex flex-col items-center justify-center gap-1 h-14 ${activeTab === 'ferramentas' ? 'bg-military-900 text-blue-400 border-b-2 border-blue-500' : 'text-military-400 hover:text-military-200'}`}
+            className={`py-2 text-xs font-black uppercase transition-all flex flex-col items-center justify-center gap-1 h-14 ${activeTab === 'ferramentas' ? 'bg-military-900 text-sky-700 border-b-2 border-sky-600' : 'text-military-400 hover:text-military-200'}`}
           >
             <Wrench className="w-4 h-4" />
             <span className="tracking-wide">Recursos</span>
@@ -5755,7 +6178,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
           <button
             onClick={() => setActiveTab('pontos')}
-            className={`py-2 text-xs font-black uppercase transition-all flex flex-col items-center justify-center gap-0.5 h-14 ${activeTab === 'pontos' ? 'bg-military-900 text-blue-400 border-b-2 border-blue-500' : 'text-military-400 hover:text-military-200'}`}
+            className={`py-2 text-xs font-black uppercase transition-all flex flex-col items-center justify-center gap-0.5 h-14 ${activeTab === 'pontos' ? 'bg-military-900 text-sky-700 border-b-2 border-sky-600' : 'text-military-400 hover:text-military-200'}`}
           >
             <MapPin className="w-4 h-4" />
             <span className="leading-tight">Pontos<br />Salvos</span>
@@ -5763,7 +6186,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           
           <button
             onClick={() => setActiveTab('camadas')}
-            className={`py-2 text-xs font-black uppercase transition-all flex flex-col items-center justify-center gap-0.5 h-14 ${activeTab === 'camadas' ? 'bg-military-900 text-blue-400 border-b-2 border-blue-500' : 'text-military-400 hover:text-military-200'}`}
+            className={`py-2 text-xs font-black uppercase transition-all flex flex-col items-center justify-center gap-0.5 h-14 ${activeTab === 'camadas' ? 'bg-military-900 text-sky-700 border-b-2 border-sky-600' : 'text-military-400 hover:text-military-200'}`}
           >
             <Layers className="w-4 h-4" />
             <span className="leading-tight">Camadas/<br />Mapas</span>
@@ -5771,7 +6194,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           
           <button
             onClick={() => setActiveTab('trajetos')}
-            className={`py-2 text-xs font-black uppercase transition-all flex flex-col items-center justify-center gap-0.5 h-14 ${activeTab === 'trajetos' ? 'bg-military-900 text-blue-400 border-b-2 border-blue-500' : 'text-military-400 hover:text-military-200'}`}
+            className={`py-2 text-xs font-black uppercase transition-all flex flex-col items-center justify-center gap-0.5 h-14 ${activeTab === 'trajetos' ? 'bg-military-900 text-sky-700 border-b-2 border-sky-600' : 'text-military-400 hover:text-military-200'}`}
           >
             <Route className="w-4 h-4" />
             <span className="leading-tight">Rotas<br />Gravadas</span>
@@ -5783,44 +6206,11 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           {activeTab === 'camadas' && (
             <div className="space-y-4">
               
-              {/* SECTION A: MAPAS DA INTERNET */}
-              <div className="border border-military-700/60 rounded-xl overflow-hidden bg-military-850/30">
-                <button
-                  onClick={() => setIsInternetBaseOpen(!isInternetBaseOpen)}
-                  className="w-full flex items-center justify-between px-4 py-3 bg-military-800/80 hover:bg-military-850 transition-colors border-b border-military-700/60 font-mono"
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="w-1.5 h-1.5 bg-blue-500 rounded-full animate-pulse" />
-                    <span className="text-xs uppercase font-extrabold text-military-100 tracking-wider">Mapas da Internet</span>
-                  </div>
-                  {isInternetBaseOpen ? <ChevronUp className="w-4 h-4 text-military-400" /> : <ChevronDown className="w-4 h-4 text-military-400" />}
-                </button>
-                
-                {isInternetBaseOpen && (
-                  <div className="p-3 space-y-1">
-                    {[
-                      { id: 'osm', name: 'OpenStreetMap Base (Online)' },
-                      { id: 'satellite', name: 'Google Satélite (Online)' },
-                      { id: 'hybrid', name: 'Google Híbrido (Online)' },
-                      { id: 'none', name: 'Apenas Grade (Offline)' }
-                    ].map(b => (
-                      <button
-                        key={b.id}
-                        onClick={() => setBaseMap(b.id as BaseMapType)}
-                        className={`w-full text-left px-3 py-2 rounded-lg text-xs font-mono font-semibold transition-all border ${baseMap === b.id ? 'bg-blue-600/30 border-blue-500 text-blue-200' : 'bg-transparent border-transparent text-military-300 hover:bg-military-800/60'}`}
-                      >
-                        {b.name}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
               {/* SECTION B: GEOPDFS/PDF IMPORTADOS */}
-              <div className="border border-military-700/60 rounded-xl overflow-hidden bg-military-850/30">
+              <div className="border border-military-750 rounded-2xl overflow-hidden bg-military-800">
                 <button
                   onClick={() => setIsGeoMapsOpen(!isGeoMapsOpen)}
-                  className="w-full flex items-center justify-between px-4 py-3 bg-military-800/80 hover:bg-military-850 transition-colors border-b border-military-700/60 font-mono"
+                  className="w-full flex items-center justify-between px-4 py-3 bg-military-800 hover:bg-military-850/60 transition-colors font-mono cursor-pointer"
                 >
                   <div className="flex items-center gap-2">
                     <span className="w-1.5 h-1.5 bg-emerald-500 rounded-full animate-pulse" />
@@ -5905,7 +6295,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                       className="py-1 px-2 bg-military-800 hover:bg-military-750 disabled:opacity-30 disabled:hover:bg-military-800 border border-military-700 rounded-lg text-military-300 hover:text-military-100 disabled:hover:text-military-300 font-mono text-[9px] font-bold uppercase flex items-center gap-1 cursor-pointer transition-all active:scale-95"
                                       title="Enviar para trás"
                                     >
-                                      <ArrowDown className="w-3 h-3 text-blue-400 shrink-0" />
+                                      <ArrowDown className="w-3 h-3 text-sky-700 shrink-0" />
                                       <span>Descer</span>
                                     </button>
                                   </div>
@@ -5918,6 +6308,11 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                 >
                                   {m.name}
                                 </h4>
+                                {(m.manualPositioning === true || m.georeferenced === false) && (
+                                  <span className="inline-block mt-1.5 font-mono text-[8.5px] font-black uppercase tracking-wider text-orange-200 bg-orange-950/80 border border-orange-500/70 px-2 py-0.5 rounded-md">
+                                    ⚠️ Sem georreferenciamento — posicionado manualmente
+                                  </span>
+                                )}
 
                                 {/* Barra de Ações: Exibir/Ocultar, Compartilhar, Excluir */}
                                 <div className="grid grid-cols-3 gap-1.5 mt-3 pt-2 border-t border-military-800/80">
@@ -6029,21 +6424,21 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
               </div>
 
               {/* SECTION C: CAMADAS VETORIAIS */}
-              <div className="border border-military-700/60 rounded-xl overflow-hidden bg-military-850/30">
+              <div className="border border-military-750 rounded-2xl overflow-hidden bg-military-800">
                 <button
                   onClick={() => setIsVectorLayersOpen(!isVectorLayersOpen)}
-                  className="w-full flex items-center justify-between px-4 py-3 bg-military-800/80 hover:bg-military-850 transition-colors border-b border-military-700/60 font-mono"
+                  className="w-full flex items-center justify-between px-4 py-3 bg-military-800 hover:bg-military-850/60 transition-colors font-mono cursor-pointer"
                 >
                   <div className="flex items-center gap-2">
-                    <span className="w-1.5 h-1.5 bg-blue-500 rounded-full animate-pulse" />
+                    <span className="w-1.5 h-1.5 bg-sky-600 rounded-full animate-pulse" />
                     <span className="text-xs uppercase font-extrabold text-military-100 tracking-wider">Camadas Vetoriais</span>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <span className="font-mono text-[8px] text-military-200 bg-military-900 border border-military-700 px-1.5 py-0.5 rounded tracking-widest font-black uppercase">
-                      GPKG / ZIP / KML / GPX
+                      GPKG / ZIP / KML / GPX / CSV
                     </span>
                     {kmlLayers.length > 0 && (
-                      <span className="font-mono text-[8px] text-blue-300 bg-blue-950/60 border border-blue-700/80 px-1.5 py-0.5 rounded font-black">
+                      <span className="font-mono text-[8px] text-sky-700 bg-sky-100 border border-sky-300 px-1.5 py-0.5 rounded font-black">
                         {kmlLayers.length}
                       </span>
                     )}
@@ -6056,14 +6451,49 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                     
                     {/* Processing / Uploading Status Indicator */}
                     {isProcessingVectorFile && (
-                      <div className="flex items-center gap-2 p-2.5 rounded-lg bg-military-950/80 border border-blue-600/60 text-blue-300 font-mono text-[9.5px]">
-                        <Loader2 className="w-4 h-4 animate-spin text-blue-400 shrink-0" />
-                        <span className="truncate">{vectorUploadStatus || "Processando arquivo vetorial..."}</span>
+                      <div className="p-2.5 rounded-lg bg-military-950/80 border border-blue-600/60 text-sky-700 font-mono text-[9.5px] space-y-2">
+                        <div className="flex items-center gap-2">
+                          <Loader2 className="w-4 h-4 animate-spin text-sky-700 shrink-0" />
+                          <span className="flex-1 break-words">{vectorUploadStatus || "Processando arquivo vetorial..."}</span>
+                          <button
+                            type="button"
+                            onClick={() => vectorImportAbortRef.current?.abort()}
+                            className="shrink-0 py-1 px-2 rounded-lg border border-red-600/60 text-red-300 font-mono text-[9px] font-bold uppercase cursor-pointer active:scale-95"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                        {vectorUploadProgress !== null && (
+                          <div className="h-1.5 rounded-full bg-military-800 overflow-hidden">
+                            <div
+                              className="h-full bg-sky-600 transition-all"
+                              style={{ width: `${vectorUploadProgress}%` }}
+                            />
+                          </div>
+                        )}
                       </div>
                     )}
 
+                    {/* Tabelas CSV CAR guardadas (atributos sem geometria) */}
+                    {carAttrTables.map(table => (
+                      <div key={table.id} className="flex items-center gap-2 p-2.5 rounded-lg bg-military-900/70 border border-military-700 font-mono text-[9.5px] text-military-200">
+                        <FileText className="w-4 h-4 text-sky-700 shrink-0" />
+                        <span className="flex-1 break-words">
+                          Tabela CSV guardada: {table.fileName} ({table.count.toLocaleString('pt-BR')} linhas, sem geometria — associa por cod_imovel ao importar o shapefile)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => removeCarAttrTable(table.id, table.fileName)}
+                          className="shrink-0 py-1 px-2 rounded-lg border border-military-700 text-military-300 font-mono text-[9px] font-bold uppercase cursor-pointer active:scale-95"
+                          title="Excluir tabela CSV guardada"
+                        >
+                          Excluir
+                        </button>
+                      </div>
+                    ))}
+
                     {/* Botão em destaque INSERIR CAMADA */}
-                    <label className="flex items-center justify-center gap-2.5 bg-blue-600 hover:bg-blue-700 active:scale-[0.99] border border-blue-700 shadow-md transition-all py-3.5 px-4 rounded-xl cursor-pointer text-white group">
+                    <label className="flex items-center justify-center gap-2.5 bg-[#14707f] hover:bg-[#123c4d] active:scale-[0.99] border border-blue-700 shadow-md transition-all py-3.5 px-4 rounded-xl cursor-pointer text-white group">
                       <Upload className="w-4 h-4 text-white group-hover:scale-110 transition-transform shrink-0" />
                       <span className="font-mono text-xs font-black uppercase tracking-wider text-white">
                         INSERIR CAMADA
@@ -6084,7 +6514,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                           <p className="font-mono text-[9px] text-military-400 tracking-wider">NENHUMA CAMADA VETORIAL ATIVA</p>
                         </div>
                       ) : (
-                        kmlLayers.map(k => {
+                        kmlLayers.map((k, layerIndex) => {
                           const isVisible = k.visible;
                           const currentColor = k.color || '#eab308';
                           const currentThickness = k.thickness || 'grossa';
@@ -6095,7 +6525,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                               key={k.id}
                               className={`rounded-2xl border-2 transition-all duration-200 overflow-hidden shadow-md ${
                                 isVisible 
-                                  ? 'bg-military-850/95 border-military-600 hover:border-blue-500/70 shadow-military-950/40 ring-1 ring-white/10' 
+                                  ? 'bg-military-850/95 border-military-600 hover:border-sky-600/70 shadow-military-950/40 ring-1 ring-white/10' 
                                   : 'bg-military-900/85 border-military-700/90 opacity-80 hover:opacity-100 ring-1 ring-white/5'
                               }`}
                             >
@@ -6111,17 +6541,27 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                     <div className="min-w-0 flex-1">
                                       <h4 
                                         className="font-sans text-xs sm:text-[13px] font-black uppercase text-military-100 tracking-wide leading-snug break-words"
-                                        title={k.name}
+                                        title={displayLayerName(k.name)}
                                       >
-                                        {k.name}
+                                        {displayLayerName(k.name)}
                                       </h4>
                                       <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-                                        <span className="font-mono text-[9px] px-2 py-0.5 rounded-md bg-military-800 border border-military-700 text-blue-300 uppercase font-black tracking-wider">
+                                        {(k.demonstrativo === true || isDemonstrativeLayerName(k.name) || isDemonstrativeLayerName(k.id)) && (
+                                          <span className="font-mono text-[8.5px] px-2 py-0.5 rounded-md bg-amber-500 border border-amber-200 text-zinc-950 uppercase font-black tracking-wider">
+                                            ⚠️ Demonstrativo — Não oficial
+                                          </span>
+                                        )}
+                                        <span className="font-mono text-[9px] px-2 py-0.5 rounded-md bg-military-800 border border-military-700 text-sky-700 uppercase font-black tracking-wider">
                                           {k.format ? k.format.toUpperCase() : 'VETORIAL'}
                                         </span>
                                         <span className="font-mono text-[10px] text-military-200 font-bold">
-                                          {k.features.length.toLocaleString('pt-BR')} feições
+                                          {layerFeatureCount(k).toLocaleString('pt-BR')} feições
                                         </span>
+                                        {k.compact?.csvMatched ? (
+                                          <span className="font-mono text-[8.5px] px-2 py-0.5 rounded-md bg-emerald-950/70 border border-emerald-700/60 text-emerald-400 uppercase font-black tracking-wider">
+                                            CSV associado: {k.compact.csvMatched.toLocaleString('pt-BR')}
+                                          </span>
+                                        ) : null}
                                         <span className="text-[9.5px] font-mono text-military-400">
                                           • Sem preenchimento
                                         </span>
@@ -6154,15 +6594,15 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                               {/* Painel de Alterações (Ocultado ou Exibido pelo Botão Opções) */}
                               {isOptionsOpen && (
                                 <div className="border-t border-military-800/80 bg-military-850/40">
-                                  {/* 2. Barra de Ações: Ocultar / Ativa e Excluir (BOTÃO FOCAR EXCLUÍDO) */}
-                                  <div className="p-3 grid grid-cols-2 gap-2 bg-military-900/40">
+                                  {/* 2. Barra de Ações: Ativa/Oculta, Compartilhar e Excluir */}
+                                  <div className="p-3 grid grid-cols-3 gap-2 bg-military-900/40">
                                     {/* Botão Visibilidade (Ativa / Oculta) com tonalidade coerente e texto nítido */}
                                     <button
                                       type="button"
                                       onClick={() => toggleKmlVisible(k.id)}
                                       className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl border font-mono text-[10px] font-bold uppercase transition-all active:scale-95 cursor-pointer ${
                                         isVisible
-                                          ? 'bg-military-750 border-blue-500/80 text-military-100 shadow-xs'
+                                          ? 'bg-military-750 border-sky-600/80 text-military-100 shadow-xs'
                                           : 'bg-military-800 hover:bg-military-750 border-military-700/80 text-military-300 hover:text-military-100'
                                       }`}
                                       title={isVisible ? "Ocultar camada do mapa" : "Exibir camada no mapa"}
@@ -6170,7 +6610,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                       {isVisible ? (
                                         <>
                                           <span className="w-2 h-2 rounded-full bg-blue-400 shrink-0 shadow-xs shadow-blue-400" />
-                                          <Eye className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                                          <Eye className="w-3.5 h-3.5 text-sky-700 shrink-0" />
                                           <span className="text-military-100 font-extrabold">Ativa</span>
                                         </>
                                       ) : (
@@ -6179,6 +6619,17 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                           <span>Oculta</span>
                                         </>
                                       )}
+                                    </button>
+
+                                    {/* Botão Compartilhar */}
+                                    <button
+                                      type="button"
+                                      onClick={() => shareVectorLayer(k)}
+                                      className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl bg-military-800 hover:bg-military-750 border border-military-700/80 text-military-200 hover:text-emerald-300 font-mono text-[10px] font-bold uppercase transition-all active:scale-95 cursor-pointer"
+                                      title="Compartilhar camada"
+                                    >
+                                      <Share2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                      <span>Enviar</span>
                                     </button>
 
                                     {/* Botão Excluir */}
@@ -6191,6 +6642,71 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                       <Trash2 className="w-3.5 h-3.5 text-red-400 shrink-0" />
                                       <span>Excluir</span>
                                     </button>
+                                  </div>
+
+                                  {/* Sobreposição: Subir/Descer + Opacidade */}
+                                  <div className="px-3 pb-3 space-y-2.5 bg-military-900/40">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="font-mono text-[9.5px] text-military-300 uppercase font-black tracking-wider">
+                                        Sobreposição:
+                                      </span>
+                                      <div className="flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => moveVectorLayer(layerIndex, 'up')}
+                                          disabled={layerIndex >= kmlLayers.length - 1}
+                                          className="py-1 px-2 bg-military-800 hover:bg-military-750 disabled:opacity-30 disabled:hover:bg-military-800 border border-military-700 rounded-lg text-emerald-300 font-mono text-[9px] font-bold uppercase flex items-center gap-1 cursor-pointer transition-all active:scale-95"
+                                          title="Subir (ficar mais por cima)"
+                                        >
+                                          <ArrowUp className="w-3 h-3 text-emerald-400 shrink-0" />
+                                          <span>Subir</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => moveVectorLayer(layerIndex, 'down')}
+                                          disabled={layerIndex <= 0}
+                                          className="py-1 px-2 bg-military-800 hover:bg-military-750 disabled:opacity-30 disabled:hover:bg-military-800 border border-military-700 rounded-lg text-military-300 hover:text-military-100 disabled:hover:text-military-300 font-mono text-[9px] font-bold uppercase flex items-center gap-1 cursor-pointer transition-all active:scale-95"
+                                          title="Descer (ficar mais para trás)"
+                                        >
+                                          <ArrowDown className="w-3 h-3 text-sky-700 shrink-0" />
+                                          <span>Descer</span>
+                                        </button>
+                                      </div>
+                                    </div>
+                                    <div className="space-y-1.5">
+                                      <div className="flex items-center justify-between">
+                                        <span className="font-mono text-[9.5px] text-military-300 uppercase font-black tracking-wider">
+                                          Opacidade / Transparência:
+                                        </span>
+                                        <span className="font-mono text-[9px] text-emerald-400 font-bold">
+                                          {Math.round((k.opacity ?? 1.0) * 100)}%
+                                        </span>
+                                      </div>
+                                      <div className="grid grid-cols-4 gap-1 bg-military-900/80 p-1 rounded-xl border border-military-700/60">
+                                        {[
+                                          { label: '100%', val: 1.0 },
+                                          { label: '75%', val: 0.75 },
+                                          { label: '50%', val: 0.5 },
+                                          { label: '25%', val: 0.25 },
+                                        ].map(op => {
+                                          const isSelected = (k.opacity ?? 1.0) === op.val;
+                                          return (
+                                            <button
+                                              key={op.label}
+                                              type="button"
+                                              onClick={() => changeKmlOpacity(k.id, op.val)}
+                                              className={`py-1.5 px-2 rounded-lg font-mono text-[10px] font-black uppercase transition-all cursor-pointer text-center ${
+                                                isSelected
+                                                  ? 'bg-emerald-600 text-white shadow-xs border border-emerald-400/40'
+                                                  : 'text-military-400 hover:text-military-100 hover:bg-military-800/60'
+                                              }`}
+                                            >
+                                              {op.label}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
                                   </div>
 
                                   {/* 3. Painel de Atributos: Cores e Espessura */}
@@ -6327,19 +6843,17 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                   setMeasuringMode('add_point');
                   syncDMSFromLatLng(center.lat, center.lng);
                   setIsMenuOpen(false);
-                  showTemporaryStatus("Modo de Adição de Pontos Ativo. Mova o mapa ou altere as coordenadas.");
                 }}
-                className="w-full flex items-center justify-between px-4 py-3 bg-military-800/80 hover:bg-military-850 transition-colors border border-military-700/60 rounded-xl font-mono cursor-pointer group"
+                className="w-full flex items-center justify-between px-4 py-3 bg-military-800 hover:bg-military-850/60 transition-colors border border-military-750 rounded-2xl font-mono cursor-pointer group"
               >
-                <div className="flex items-center gap-2">
-                  <span className="w-1.5 h-1.5 bg-blue-500 rounded-full animate-pulse" />
+                <div className="flex items-center gap-2.5">
+                  <span className="p-2 rounded-xl bg-sky-100 text-[#14707f] flex items-center justify-center"><MapPin className="w-4 h-4" /></span>
                   <span className="text-xs uppercase font-extrabold text-military-100 tracking-wider">Adicionar Ponto</span>
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="font-mono text-[8px] text-military-300 bg-military-900 border border-military-700 px-1.5 py-0.5 rounded tracking-widest font-black uppercase">
                     {savedPoints.filter(p => !p.isTrack).length} Salvos
                   </span>
-                  <MapPin className="w-4 h-4 text-blue-400 group-hover:scale-110 transition-transform" />
                 </div>
               </button>
 
@@ -6351,17 +6865,17 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
               <div className="space-y-3">
                 
                 {/* 1. MEDIR DISTÂNCIA */}
-                <div className="border border-military-700/60 rounded-xl overflow-hidden bg-military-850/30">
+                <div className="border border-military-750 rounded-2xl overflow-hidden bg-military-800">
                   <button
                     onClick={() => {
                       setIsDistanceDropdownOpen(!isDistanceDropdownOpen);
                       setIsAreaDropdownOpen(false);
                       setIsTrackDropdownOpen(false);
                     }}
-                    className="w-full flex items-center justify-between px-4 py-3 bg-military-800/80 hover:bg-military-850 transition-colors border-b border-military-700/60 font-mono"
+                    className="w-full flex items-center justify-between px-4 py-3 bg-military-800 hover:bg-military-850/60 transition-colors font-mono cursor-pointer"
                   >
-                    <div className="flex items-center gap-2">
-                      <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse" />
+                    <div className="flex items-center gap-2.5">
+                      <span className="p-2 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center"><Route className="w-4 h-4" /></span>
                       <span className="text-xs uppercase font-extrabold text-military-100 tracking-wider">Medir Distância</span>
                     </div>
                     <div className="flex items-center gap-2">
@@ -6380,11 +6894,10 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                           setMeasuringMode('measure_distance');
                           setMeasurePoints([]);
                           setIsMenuOpen(false); // Close slider to let user click on canvas
-                          showTemporaryStatus("Modo Medição de Distância Ativo. Clique no mapa para adicionar pontos.");
-                        }}
-                        className="w-full flex items-center justify-center gap-2 border border-dashed border-military-650 hover:border-blue-500 hover:bg-military-800/30 transition-all p-3 rounded-lg text-military-205 cursor-pointer"
+                                }}
+                        className="w-full flex items-center justify-center gap-2 border border-dashed border-military-650 hover:border-sky-600 hover:bg-military-800/30 transition-all p-3 rounded-lg text-military-205 cursor-pointer"
                       >
-                        <Plus className="w-4 h-4 text-blue-500 shrink-0" />
+                        <Plus className="w-4 h-4 text-sky-700 shrink-0" />
                         <span className="font-mono text-[11px] font-bold uppercase tracking-wider">Medir Nova Distância</span>
                       </button>
 
@@ -6423,7 +6936,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                         showTemporaryStatus(`Centrado em: ${sd.name}`);
                                       }
                                     }}
-                                    className="px-2 py-1 bg-blue-600 hover:bg-blue-500 text-white font-mono text-[9px] font-black rounded-lg uppercase tracking-wider transition-all"
+                                    className="px-2 py-1 bg-[#14707f] hover:bg-[#14707f] text-white font-mono text-[9px] font-black rounded-lg uppercase tracking-wider transition-all"
                                   >
                                     Ir
                                   </button>
@@ -6477,7 +6990,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                         className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white"
                                         title="Compartilhar como KML"
                                       >
-                                        <Share2 className="w-3.5 h-3.5 text-blue-400 mb-0.5" />
+                                        <Share2 className="w-3.5 h-3.5 text-sky-700 mb-0.5" />
                                         <span className="font-mono text-[7.5px] uppercase tracking-wide">Partilhar</span>
                                       </button>
 
@@ -6489,7 +7002,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                         className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white"
                                         title="Editar Nome"
                                       >
-                                        <Pencil className="w-3.5 h-3.5 text-blue-400 mb-0.5" />
+                                        <Pencil className="w-3.5 h-3.5 text-sky-700 mb-0.5" />
                                         <span className="font-mono text-[7.5px] uppercase tracking-wide">Editar</span>
                                       </button>
 
@@ -6502,7 +7015,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                         className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white"
                                         title="Copiar Coordenadas"
                                       >
-                                        <Copy className="w-3.5 h-3.5 text-blue-400 mb-0.5" />
+                                        <Copy className="w-3.5 h-3.5 text-sky-700 mb-0.5" />
                                         <span className="font-mono text-[7.5px] uppercase tracking-wide">Copiar</span>
                                       </button>
 
@@ -6530,17 +7043,17 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                 </div>
 
                 {/* 2. ÁREA (HA) DROPDOWN */}
-                <div className="border border-military-700/60 rounded-xl overflow-hidden bg-military-850/30">
+                <div className="border border-military-750 rounded-2xl overflow-hidden bg-military-800">
                   <button
                     onClick={() => {
                       setIsAreaDropdownOpen(!isAreaDropdownOpen);
                       setIsDistanceDropdownOpen(false);
                       setIsTrackDropdownOpen(false);
                     }}
-                    className="w-full flex items-center justify-between px-4 py-3 bg-military-800/80 hover:bg-military-850 transition-colors border-b border-military-700/60 font-mono"
+                    className="w-full flex items-center justify-between px-4 py-3 bg-military-800 hover:bg-military-850/60 transition-colors font-mono cursor-pointer"
                   >
-                    <div className="flex items-center gap-2">
-                      <span className="w-1.5 h-1.5 bg-yellow-500 rounded-full animate-pulse" />
+                    <div className="flex items-center gap-2.5">
+                      <span className="p-2 rounded-xl bg-sky-100 text-sky-700 flex items-center justify-center"><Maximize2 className="w-4 h-4" /></span>
                       <span className="text-xs uppercase font-extrabold text-military-100 tracking-wider">Calcular Área</span>
                     </div>
                     <div className="flex items-center gap-2">
@@ -6559,8 +7072,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                           setMeasuringMode('measure_area');
                           setAreaPoints([]);
                           setIsMenuOpen(false); // Close slider to let user click on canvas
-                          showTemporaryStatus("Modo Medição de Área Ativo. Clique em 3 ou mais pontos no mapa.");
-                        }}
+                                }}
                         className="w-full flex items-center justify-center gap-2 border border-dashed border-military-650 hover:border-yellow-600 hover:bg-military-800/30 transition-all p-3 rounded-lg text-military-205 cursor-pointer"
                       >
                         <Plus className="w-4 h-4 text-yellow-600 shrink-0" />
@@ -6602,7 +7114,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                         showTemporaryStatus(`Centrado em: ${sa.name}`);
                                       }
                                     }}
-                                    className="px-2 py-1 bg-blue-600 hover:bg-blue-500 text-white font-mono text-[9px] font-black rounded-lg uppercase tracking-wider transition-all"
+                                    className="px-2 py-1 bg-[#14707f] hover:bg-[#14707f] text-white font-mono text-[9px] font-black rounded-lg uppercase tracking-wider transition-all"
                                   >
                                     Ir
                                   </button>
@@ -6656,7 +7168,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                         className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white"
                                         title="Compartilhar como KML"
                                       >
-                                        <Share2 className="w-3.5 h-3.5 text-blue-400 mb-0.5" />
+                                        <Share2 className="w-3.5 h-3.5 text-sky-700 mb-0.5" />
                                         <span className="font-mono text-[7.5px] uppercase tracking-wide">Partilhar</span>
                                       </button>
 
@@ -6668,7 +7180,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                         className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white"
                                         title="Editar Nome"
                                       >
-                                        <Pencil className="w-3.5 h-3.5 text-blue-400 mb-0.5" />
+                                        <Pencil className="w-3.5 h-3.5 text-sky-700 mb-0.5" />
                                         <span className="font-mono text-[7.5px] uppercase tracking-wide">Editar</span>
                                       </button>
 
@@ -6681,7 +7193,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                         className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white"
                                         title="Copiar Coordenadas"
                                       >
-                                        <Copy className="w-3.5 h-3.5 text-blue-400 mb-0.5" />
+                                        <Copy className="w-3.5 h-3.5 text-sky-700 mb-0.5" />
                                         <span className="font-mono text-[7.5px] uppercase tracking-wide">Copiar</span>
                                       </button>
 
@@ -6709,17 +7221,17 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                 </div>
 
                 {/* 3. GRAVAR TRILHAS */}
-                <div className="border border-military-700/60 rounded-xl overflow-hidden bg-military-850/30">
+                <div className="border border-military-750 rounded-2xl overflow-hidden bg-military-800">
                   <button
                     onClick={() => {
                       setIsTrackDropdownOpen(!isTrackDropdownOpen);
                       setIsDistanceDropdownOpen(false);
                       setIsAreaDropdownOpen(false);
                     }}
-                    className="w-full flex items-center justify-between px-4 py-3 bg-military-800/80 hover:bg-military-850 transition-colors border-b border-military-700/60 font-mono cursor-pointer"
+                    className="w-full flex items-center justify-between px-4 py-3 bg-military-800 hover:bg-military-850/60 transition-colors font-mono cursor-pointer"
                   >
-                    <div className="flex items-center gap-2">
-                      <span className={`w-1.5 h-1.5 rounded-full ${isRecordingGpsTrack ? 'bg-red-500 animate-ping' : 'bg-emerald-500 animate-pulse'}`} />
+                    <div className="flex items-center gap-2.5">
+                      <span className={`p-2 rounded-xl flex items-center justify-center ${isRecordingGpsTrack ? 'bg-red-100 text-red-600' : 'bg-teal-100 text-teal-700'}`}><Navigation className="w-4 h-4" /></span>
                       <span className="text-xs uppercase font-extrabold text-military-100 tracking-wider">Gravar Trilhas</span>
                     </div>
                     <div className="flex items-center gap-2">
@@ -6803,32 +7315,6 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                         </div>
                       ) : (
                         <div className="space-y-3">
-                          {/* GPS Mode Selector */}
-                          <div>
-                            <span className="font-mono text-[8px] uppercase font-black text-military-450 block mb-1.5 tracking-wide">FONTE DE LOCALIZAÇÃO GPS</span>
-                            <div className="grid grid-cols-2 gap-2">
-                              <button
-                                onClick={() => {
-                                  setSimulatedGps(true);
-                                  showTemporaryStatus("GPS Simulado ativado (Acre).");
-                                }}
-                                className={`py-1.5 px-2 border rounded-lg font-sans text-[8.5px] font-black uppercase transition-all cursor-pointer ${simulatedGps ? 'bg-emerald-950/40 border-emerald-500 text-emerald-300' : 'bg-military-900 border-military-750 text-military-400 hover:text-military-200'}`}
-                              >
-                                SIMULADO (WALK)
-                              </button>
-                              <button
-                                onClick={() => {
-                                  setSimulatedGps(false);
-                                  showTemporaryStatus("GPS Real ativado. Conectando ao hardware...");
-                                  centerOnGps();
-                                }}
-                                className={`py-1.5 px-2 border rounded-lg font-sans text-[8.5px] font-black uppercase transition-all cursor-pointer ${!simulatedGps ? 'bg-blue-950/20 border-blue-600/80 text-blue-400' : 'bg-military-900 border-military-750 text-military-400 hover:text-military-200'}`}
-                              >
-                                REAL (CELULAR)
-                              </button>
-                            </div>
-                          </div>
-
                           {/* Name input */}
                           <div>
                             <label className="font-mono text-[8px] uppercase font-black text-military-450 block mb-1 tracking-wide">
@@ -6847,10 +7333,10 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                           <button
                             onClick={() => {
                               const nameToUse = inputTrackName.trim() || `TRILHA GPS ${savedPoints.filter(p => p.isTrack).length + 1}`;
-                              startNewRecording(nameToUse);
-                              setInputTrackName('');
-                              setIsMenuOpen(false);
-                              showTemporaryStatus(`Gravação de trilha iniciada: ${nameToUse}`);
+                              if (startNewRecording(nameToUse)) {
+                                setInputTrackName('');
+                                setIsMenuOpen(false);
+                              }
                             }}
                             className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 border border-emerald-500 text-white font-sans text-[11px] font-black uppercase rounded-xl tracking-wider shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
                           >
@@ -6896,7 +7382,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                             showTemporaryStatus(`Centrado na trilha: ${track.name}`);
                                           }
                                         }}
-                                        className="px-2 py-1 bg-blue-600 hover:bg-blue-500 text-white font-mono text-[9px] font-black rounded-lg uppercase tracking-wider transition-all cursor-pointer"
+                                        className="px-2 py-1 bg-[#14707f] hover:bg-[#14707f] text-white font-mono text-[9px] font-black rounded-lg uppercase tracking-wider transition-all cursor-pointer"
                                       >
                                         Ir
                                       </button>
@@ -6973,7 +7459,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                             className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white cursor-pointer"
                                             title="Compartilhar como KML"
                                           >
-                                            <Share2 className="w-3.5 h-3.5 text-blue-400 mb-0.5" />
+                                            <Share2 className="w-3.5 h-3.5 text-sky-700 mb-0.5" />
                                             <span className="font-mono text-[7.5px] uppercase tracking-wide">Partilhar</span>
                                           </button>
 
@@ -6985,7 +7471,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                             className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white cursor-pointer"
                                             title="Editar Nome"
                                           >
-                                            <Pencil className="w-3.5 h-3.5 text-blue-400 mb-0.5" />
+                                            <Pencil className="w-3.5 h-3.5 text-sky-700 mb-0.5" />
                                             <span className="font-mono text-[7.5px] uppercase tracking-wide">Editar</span>
                                           </button>
 
@@ -6998,7 +7484,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                             className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white cursor-pointer"
                                             title="Copiar Coordenadas"
                                           >
-                                            <Copy className="w-3.5 h-3.5 text-blue-400 mb-0.5" />
+                                            <Copy className="w-3.5 h-3.5 text-sky-700 mb-0.5" />
                                             <span className="font-mono text-[7.5px] uppercase tracking-wide">Copiar</span>
                                           </button>
 
@@ -7035,7 +7521,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
             <div className="space-y-4">
               <div className="flex items-center justify-between border-b border-military-800 pb-2">
                 <span className="font-mono text-[9px] text-military-400 uppercase tracking-widest font-black">MARCADORES REGISTRADOS</span>
-                <span className="font-mono text-[8.5px] text-blue-400 bg-blue-900/30 border border-blue-800/50 px-2 py-0.5 rounded-full uppercase font-bold">
+                <span className="font-mono text-[8.5px] text-sky-700 bg-blue-900/30 border border-blue-800/50 px-2 py-0.5 rounded-full uppercase font-bold">
                   {savedPoints.length} total
                 </span>
               </div>
@@ -7063,8 +7549,8 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                           <div className="flex items-center gap-3 truncate max-w-[75%]">
                             {/* Left Icon Badge based on element type */}
                             {isTrackItem ? (
-                              <div className="w-9 h-9 rounded-xl bg-purple-950/30 border border-purple-800/50 flex items-center justify-center text-purple-400 shrink-0" title="Trilha GPS">
-                                <Route className="w-4 h-4 text-purple-400" />
+                              <div className="w-9 h-9 rounded-xl bg-sky-100 border border-sky-200 flex items-center justify-center text-[#14707f] shrink-0" title="Trilha GPS">
+                                <Route className="w-4 h-4 text-[#14707f]" />
                               </div>
                             ) : (
                               <div className="w-9 h-9 rounded-xl bg-military-900 border border-military-750 flex items-center justify-center text-military-300 shrink-0" title="Ponto Marcador">
@@ -7080,15 +7566,15 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                               {isTrackItem ? (
                                 <div className="flex flex-col gap-0.5 mt-1 font-mono text-[8.5px] text-military-400">
                                   <div className="flex items-center gap-1">
-                                    <span className="text-[7px] font-black text-purple-400 uppercase bg-purple-950/40 border border-purple-900/50 px-1 py-0.2 rounded">DIST</span>
+                                    <span className="text-[7px] font-black text-[#14707f] uppercase bg-purple-950/40 border border-purple-900/50 px-1 py-0.2 rounded">DIST</span>
                                     <span>{formatDistance(pt.distance || 0)}</span>
                                   </div>
                                   <div className="flex items-center gap-1">
-                                    <span className="text-[7px] font-black text-purple-400 uppercase bg-purple-950/40 border border-purple-900/50 px-1 py-0.2 rounded">TEMPO</span>
+                                    <span className="text-[7px] font-black text-[#14707f] uppercase bg-purple-950/40 border border-purple-900/50 px-1 py-0.2 rounded">TEMPO</span>
                                     <span>{formatElapsedTime(pt.duration || 0)}</span>
                                   </div>
                                   <div className="flex items-center gap-1">
-                                    <span className="text-[7px] font-black text-purple-400 uppercase bg-purple-950/40 border border-purple-900/50 px-1 py-0.2 rounded">PTS</span>
+                                    <span className="text-[7px] font-black text-[#14707f] uppercase bg-purple-950/40 border border-purple-900/50 px-1 py-0.2 rounded">PTS</span>
                                     <span>{pt.points ? pt.points.length : 0} coordenadas</span>
                                   </div>
                                 </div>
@@ -7117,7 +7603,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                 setIsMenuOpen(false); // Close slider to let user view
                                 showTemporaryStatus(`Centrado em: ${pt.name}`);
                               }}
-                              className="px-2.5 py-1 bg-military-900 border border-military-750 hover:bg-blue-600 hover:text-white hover:border-blue-600 text-military-350 text-[9px] font-black rounded-lg uppercase tracking-wider transition-all cursor-pointer"
+                              className="px-2.5 py-1 bg-military-900 border border-military-750 hover:bg-[#14707f] hover:text-white hover:border-blue-600 text-military-350 text-[9px] font-black rounded-lg uppercase tracking-wider transition-all cursor-pointer"
                               title="Ir ao local"
                             >
                               Ir
@@ -7147,7 +7633,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                               className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white"
                               title="Visualizar no mapa"
                             >
-                              <Eye className="w-3.5 h-3.5 text-blue-400 mb-0.5" />
+                              <Eye className="w-3.5 h-3.5 text-sky-700 mb-0.5" />
                               <span className="font-mono text-[7.5px] uppercase tracking-wide">Olhar</span>
                             </button>
 
@@ -7242,8 +7728,8 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
               {/* Tactical GPS Header */}
               <div className="border border-military-750 bg-military-850 rounded-xl p-4 shadow-sm">
                 <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-lg bg-purple-950/40 border border-purple-800/50 flex items-center justify-center text-purple-400">
-                    <Route className="w-4 h-4 text-purple-400" />
+                  <div className="w-8 h-8 rounded-lg bg-purple-950/40 border border-sky-200 flex items-center justify-center text-[#14707f]">
+                    <Route className="w-4 h-4 text-[#14707f]" />
                   </div>
                   <div className="flex flex-col">
                     <h4 className="font-sans text-xs font-black uppercase text-military-100 tracking-wide">Rastreador de Percurso GPS</h4>
@@ -7275,26 +7761,26 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                     {/* Time Elapsed */}
                     <div className="border border-military-750 bg-military-800/80 rounded-xl p-3 flex flex-col justify-between">
                       <span className="font-mono text-[8px] uppercase font-black text-military-450 tracking-wide">TEMPO DECORRIDO</span>
-                      <span className="font-mono text-lg font-black text-white mt-1 leading-none">{formatElapsedTime(recordedTrackElapsedTime)}</span>
+                      <span className="font-mono text-lg font-black text-military-300 mt-1 leading-none">{formatElapsedTime(recordedTrackElapsedTime)}</span>
                     </div>
 
                     {/* Distance */}
                     <div className="border border-military-750 bg-military-800/80 rounded-xl p-3 flex flex-col justify-between">
                       <span className="font-mono text-[8px] uppercase font-black text-military-450 tracking-wide">DISTÂNCIA TOTAL</span>
-                      <span className="font-mono text-lg font-black text-purple-400 mt-1 leading-none">{formatDistance(recordedTrackDistance)}</span>
+                      <span className="font-mono text-lg font-black text-[#14707f] mt-1 leading-none">{formatDistance(recordedTrackDistance)}</span>
                     </div>
 
                     {/* Point Count */}
                     <div className="border border-military-750 bg-military-800/80 rounded-xl p-3 flex flex-col justify-between">
                       <span className="font-mono text-[8px] uppercase font-black text-military-450 tracking-wide">PONTOS CAPTURADOS</span>
-                      <span className="font-mono text-lg font-black text-blue-400 mt-1 leading-none">{recordedTrackPoints.length}</span>
+                      <span className="font-mono text-lg font-black text-sky-700 mt-1 leading-none">{recordedTrackPoints.length}</span>
                     </div>
 
                     {/* Precision/Status */}
                     <div className="border border-military-750 bg-military-800/80 rounded-xl p-3 flex flex-col justify-between">
                       <span className="font-mono text-[8px] uppercase font-black text-military-450 tracking-wide">MODO / SINAL</span>
-                      <span className="font-mono text-[11px] font-black text-emerald-400 mt-1 leading-none uppercase truncate">
-                        {simulatedGps ? "⚡ SIMULADO (Acre)" : (gpsCoords ? `📡 REAL (~${gpsCoords.accuracy.toFixed(1)}m)` : "📡 REAL (Aguardando...)")}
+                      <span className="font-mono text-[11px] font-black text-emerald-600 mt-1 leading-none uppercase truncate">
+                        {gpsCoords ? `📡 REAL (~${gpsCoords.accuracy.toFixed(1)}m)` : "📡 REAL (Aguardando...)"}
                       </span>
                     </div>
                   </div>
@@ -7380,40 +7866,6 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                 </div>
               ) : (
                 <div className="flex flex-col gap-4">
-                  {/* GPS Mode Selector Card */}
-                  <div className="border border-military-750 bg-military-800/50 rounded-xl p-3">
-                    <span className="font-mono text-[8px] uppercase font-black text-military-450 block mb-2 tracking-wide">FONTE DE LOCALIZAÇÃO GPS</span>
-                    
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        onClick={() => {
-                          setSimulatedGps(true);
-                          showTemporaryStatus("GPS Simulado ativado (Acre). Perfeito para demonstrações em desktop.");
-                        }}
-                        className={`py-2 px-2.5 border rounded-lg font-sans text-[9px] font-black uppercase transition-all cursor-pointer ${simulatedGps ? 'bg-emerald-950/40 border-emerald-500 text-emerald-300' : 'bg-military-900 border-military-750 text-military-400 hover:text-military-200'}`}
-                      >
-                        SIMULADO (WALK)
-                      </button>
-                      
-                      <button
-                        onClick={() => {
-                          setSimulatedGps(false);
-                          showTemporaryStatus("GPS Real ativado. Conectando ao hardware do smartphone...");
-                          centerOnGps();
-                        }}
-                        className={`py-2 px-2.5 border rounded-lg font-sans text-[9px] font-black uppercase transition-all cursor-pointer ${!simulatedGps ? 'bg-blue-950/20 border-blue-600/80 text-blue-400' : 'bg-military-900 border-military-750 text-military-400 hover:text-military-200'}`}
-                      >
-                        REAL (CELULAR)
-                      </button>
-                    </div>
-
-                    <p className="font-mono text-[8px] text-military-400 mt-2.5 leading-normal uppercase">
-                      {simulatedGps 
-                        ? "⚠️ O GPS Simulado gera uma caminhada em Rio Branco-AC para demonstração fácil das linhas." 
-                        : "📡 Utiliza a geolocalização exata do navegador. Ideal para monitoramento em campo aberto."}
-                    </p>
-                  </div>
-
                   {/* Name field input card */}
                   <div className="border border-military-750 bg-military-800/50 rounded-xl p-3">
                     <label className="font-mono text-[8px] uppercase font-black text-military-450 block mb-1.5 tracking-wide">
@@ -7436,17 +7888,13 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                       <div className="flex items-center gap-1.5">
                         <span className="bg-military-800 border border-military-700 px-1 py-0.2 rounded text-[7px] font-black text-military-400 uppercase">POS</span>
                         <span>
-                          {simulatedGps 
-                            ? `${simGpsCoords.lat.toFixed(6)}, ${simGpsCoords.lng.toFixed(6)}` 
-                            : (gpsCoords ? `${gpsCoords.lat.toFixed(6)}, ${gpsCoords.lng.toFixed(6)}` : "Não obtido")}
+                          {gpsCoords ? `${gpsCoords.lat.toFixed(6)}, ${gpsCoords.lng.toFixed(6)}` : "Não obtido"}
                         </span>
                       </div>
                       <div className="flex items-center gap-1.5 mt-0.5">
                         <span className="bg-military-800 border border-military-700 px-1 py-0.2 rounded text-[7px] font-black text-military-400 uppercase">PREC</span>
                         <span>
-                          {simulatedGps 
-                            ? "Simulação perfeita (0m)" 
-                            : (gpsCoords ? `± ${gpsCoords.accuracy.toFixed(1)} metros` : "Aguardando sinal")}
+                          {gpsCoords ? `± ${gpsCoords.accuracy.toFixed(1)} metros` : "Aguardando sinal"}
                         </span>
                       </div>
                     </div>
@@ -7456,8 +7904,9 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                   <button
                     onClick={() => {
                       const nameToUse = inputTrackName.trim() || `TRILHA GPS ${savedPoints.filter(p => p.isTrack).length + 1}`;
-                      startNewRecording(nameToUse);
-                      setInputTrackName(''); // Clear field
+                      if (startNewRecording(nameToUse)) {
+                        setInputTrackName(''); // Clear field
+                      }
                     }}
                     className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 border border-emerald-500 text-white font-sans text-[11px] font-black uppercase rounded-xl tracking-wider shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
                   >
@@ -7478,14 +7927,14 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
               <div id="pm-avatar" className="w-10 h-10 rounded-full overflow-hidden bg-military-950 flex items-center justify-center shadow-md border border-military-700">
                 <img 
                   src={brandLogo} 
-                  alt="Aplicações Ambientais Logo" 
+                  alt="Aplicações BPA Logo" 
                   className="w-full h-full object-cover"
                   referrerPolicy="no-referrer" 
                 />
               </div>
               <div className="flex flex-col">
                 <span className="font-sans text-[11px] font-bold text-military-100 uppercase tracking-wide">
-                  Aplicações Ambientais Pro
+                  Aplicações BPA
                 </span>
                 <span className="font-sans text-[9px] text-military-400 uppercase tracking-widest font-bold">
                   Geoprocessamento

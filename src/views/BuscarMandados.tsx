@@ -125,14 +125,69 @@ function HighlightedText({ text, query, className = "text-black" }: { text: stri
   );
 }
 
-// --- DATABASE PERSISTENCE SYSTEM (IndexedDB for high capacity storage without QuotaExceededError) ---
+// --- DATABASE PERSISTENCE SYSTEM (IndexedDB criptografado) ---
+// Mandados e textos de PDFs importados contêm dados pessoais sensíveis, por
+// isso são gravados SOMENTE no IndexedDB, criptografados com AES-GCM
+// (WebCrypto). A chave é do aparelho, não exportável (extractable: false) e
+// fica guardada no próprio IndexedDB (store 'crypto_keys'), via structured
+// clone do CryptoKey. Formato gravado: { v: 1, iv: <base64>, data: <base64> },
+// com IV aleatório a cada gravação.
+//
+// Nada de dados pessoais é duplicado em localStorage. As cópias antigas em
+// texto puro ('bpa_mandados_db' / 'bpa_attached_files' e registros puros no
+// IndexedDB) são migradas para o formato criptografado na primeira leitura e
+// só então removidas do localStorage. Se a migração falhar, os dados antigos
+// são mantidos como estavam e o usuário é avisado.
+//
+// Limitação honesta: a chave mora no aparelho, então isso protege contra
+// leitura direta do banco/backup, mas NÃO contra quem usa o aparelho já
+// desbloqueado com o app aberto.
 const MANDADOS_DB_NAME = 'BpaMandadosDB_v2';
-const MANDADOS_DB_VERSION = 1;
+// v2: adiciona a store 'crypto_keys' (chave do aparelho). Bancos v1 existentes
+// são atualizados no onupgradeneeded sem apagar 'mandados'/'attached_files'.
+const MANDADOS_DB_VERSION = 2;
+const DEVICE_KEY_ID = 'device_key_v1';
+const LEGACY_LOCAL_STORAGE_KEYS = {
+  mandados: 'bpa_mandados_db',
+  attached_files: 'bpa_attached_files',
+} as const;
+
+type MandadosStoreName = keyof typeof LEGACY_LOCAL_STORAGE_KEYS;
+
+interface EncryptedEnvelope {
+  v: 1;
+  iv: string;
+  data: string;
+}
+
+function isEncryptedEnvelope(value: unknown): value is EncryptedEnvelope {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return candidate.v === 1 && typeof candidate.iv === 'string' && typeof candidate.data === 'string';
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const CHUNK_SIZE = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK_SIZE));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
 
 function openMandadosDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (typeof window === 'undefined' || !window.indexedDB) {
-      reject(new Error("IndexedDB não disponível."));
+      reject(new Error('IndexedDB não disponível neste aparelho/navegador.'));
       return;
     }
     const req = indexedDB.open(MANDADOS_DB_NAME, MANDADOS_DB_VERSION);
@@ -144,50 +199,264 @@ function openMandadosDB(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains('attached_files')) {
         db.createObjectStore('attached_files');
       }
+      if (!db.objectStoreNames.contains('crypto_keys')) {
+        db.createObjectStore('crypto_keys');
+      }
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => reject(req.error ?? new Error('Falha ao abrir o banco local.'));
+    req.onblocked = () => reject(new Error('Banco local bloqueado por outra aba/versão do app. Feche as outras abas e tente novamente.'));
   });
 }
 
-export async function saveMandadosToStorage(mandadosList: Mandado[]): Promise<void> {
-  // Primary save: IndexedDB (virtually unlimited quota)
-  try {
-    const db = await openMandadosDB();
-    const tx = db.transaction('mandados', 'readwrite');
-    tx.objectStore('mandados').put(mandadosList, 'current_mandados');
-  } catch (err) {
-    console.warn("Falha ao salvar no IndexedDB (mandados):", err);
-  }
+function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error('Falha em operação do banco local.'));
+  });
+}
 
-  // Backup save: localStorage (wrapped safely to prevent QuotaExceededError)
+// Aguarda a conclusão real da transação (não só o enfileiramento do put).
+function idbTransactionDone(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Falha ao gravar no banco local.'));
+    tx.onabort = () => reject(tx.error ?? new Error('Gravação no banco local foi abortada.'));
+  });
+}
+
+function requireWebCrypto(): SubtleCrypto {
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw new Error('Criptografia (WebCrypto) indisponível: é necessário contexto seguro (HTTPS ou app instalado). Nenhum dado foi gravado em texto puro.');
+  }
+  return crypto.subtle;
+}
+
+let deviceKeyPromise: Promise<CryptoKey> | null = null;
+
+function getOrCreateDeviceKey(db: IDBDatabase): Promise<CryptoKey> {
+  if (!deviceKeyPromise) {
+    deviceKeyPromise = (async () => {
+      const subtle = requireWebCrypto();
+      const existing = await idbRequest(
+        db.transaction('crypto_keys', 'readonly').objectStore('crypto_keys').get(DEVICE_KEY_ID)
+      );
+      if (existing !== undefined) {
+        if (typeof CryptoKey !== 'undefined' && existing instanceof CryptoKey) {
+          return existing;
+        }
+        // Nunca sobrescrever uma chave desconhecida: isso tornaria os dados
+        // já criptografados irrecuperáveis.
+        throw new Error('Chave de criptografia do aparelho está corrompida. Os dados salvos foram mantidos e não serão sobrescritos.');
+      }
+
+      const generated = await subtle.generateKey(
+        { name: 'AES-GCM', length: 256 },
+        false, // não exportável
+        ['encrypt', 'decrypt']
+      );
+
+      // Reivindicação atômica na primeira execução: transações readwrite na
+      // mesma store são serializadas entre abas, então só uma chave vence;
+      // quem perder usa a chave já gravada em vez de substituí-la.
+      const tx = db.transaction('crypto_keys', 'readwrite');
+      const store = tx.objectStore('crypto_keys');
+      const current = await idbRequest(store.get(DEVICE_KEY_ID));
+      let key = generated;
+      if (current !== undefined) {
+        if (!(typeof CryptoKey !== 'undefined' && current instanceof CryptoKey)) {
+          tx.abort();
+          throw new Error('Chave de criptografia do aparelho está corrompida. Os dados salvos foram mantidos e não serão sobrescritos.');
+        }
+        key = current;
+      } else {
+        store.put(generated, DEVICE_KEY_ID);
+      }
+      await idbTransactionDone(tx);
+      return key;
+    })();
+    // Não cachear falha: a próxima tentativa pode funcionar (ex.: aba que
+    // bloqueava o banco foi fechada).
+    deviceKeyPromise.catch(() => { deviceKeyPromise = null; });
+  }
+  return deviceKeyPromise;
+}
+
+async function encryptJSON(key: CryptoKey, value: unknown): Promise<EncryptedEnvelope> {
+  const subtle = requireWebCrypto();
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plaintext = new TextEncoder().encode(JSON.stringify(value));
+  const ciphertext = await subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext);
+  return { v: 1, iv: bytesToBase64(iv), data: bytesToBase64(new Uint8Array(ciphertext)) };
+}
+
+async function decryptJSON(key: CryptoKey, envelope: EncryptedEnvelope): Promise<unknown> {
+  const subtle = requireWebCrypto();
+  const plaintext = await subtle.decrypt(
+    { name: 'AES-GCM', iv: base64ToBytes(envelope.iv) },
+    key,
+    base64ToBytes(envelope.data)
+  );
+  return JSON.parse(new TextDecoder().decode(plaintext));
+}
+
+function removeLegacyLocalStorageCopy(storeName: MandadosStoreName): void {
   try {
-    localStorage.setItem('bpa_mandados_db', JSON.stringify(mandadosList));
-  } catch (e) {
-    console.warn("localStorage quota excedida para bpa_mandados_db. Dados armazenados com segurança no IndexedDB.");
+    localStorage.removeItem(LEGACY_LOCAL_STORAGE_KEYS[storeName]);
+  } catch {
+    // localStorage indisponível: nada a remover.
   }
 }
 
-export async function saveAttachedFilesToStorage(filesList: any[]): Promise<void> {
-  // Primary save: IndexedDB (virtually unlimited quota for PDF text/lines)
+// Grava a coleção criptografada e aguarda a transação. Lança erro em caso de
+// falha (o chamador avisa o usuário); o registro anterior permanece intacto.
+async function saveEncryptedCollection(
+  storeName: MandadosStoreName,
+  recordKey: string,
+  value: unknown[]
+): Promise<void> {
+  const db = await openMandadosDB();
   try {
-    const db = await openMandadosDB();
-    const tx = db.transaction('attached_files', 'readwrite');
-    tx.objectStore('attached_files').put(filesList, 'current_attached_files');
-  } catch (err) {
-    console.warn("Falha ao salvar no IndexedDB (arquivos anexados):", err);
+    const key = await getOrCreateDeviceKey(db);
+    const envelope = await encryptJSON(key, value);
+    const tx = db.transaction(storeName, 'readwrite');
+    tx.objectStore(storeName).put(envelope, recordKey);
+    await idbTransactionDone(tx);
+  } finally {
+    db.close();
   }
+  // Gravação criptografada concluída: remover eventual cópia antiga em texto
+  // puro do localStorage (nunca duplicar dados pessoais lá).
+  removeLegacyLocalStorageCopy(storeName);
+}
 
-  // Backup save: try localStorage safely
+export async function saveMandadosToStorage(mandadosList: Mandado[]): Promise<void> {
+  await saveEncryptedCollection('mandados', 'current_mandados', mandadosList);
+}
+
+export async function saveAttachedFilesToStorage(filesList: any[]): Promise<void> {
+  await saveEncryptedCollection('attached_files', 'current_attached_files', filesList);
+}
+
+interface LoadCollectionResult {
+  // true quando existe registro salvo, mesmo que seja uma lista vazia (base
+  // apagada de propósito não deve "ressuscitar" de cópias antigas).
+  found: boolean;
+  value: any[];
+  // Aviso não bloqueante: os dados foram lidos, mas algo precisa de atenção
+  // (ex.: migração para o formato criptografado ainda pendente).
+  warning?: string;
+}
+
+const MIGRATION_PENDING_WARNING =
+  'Os dados antigos foram lidos, mas ainda não foi possível criptografá-los neste aparelho. Eles foram mantidos como estavam; feche e reabra o módulo para tentar novamente.';
+
+// Migra uma coleção em texto puro para o formato criptografado. Só remove a
+// cópia do localStorage depois que a gravação criptografada conclui.
+async function migratePlainCollection(
+  db: IDBDatabase,
+  storeName: MandadosStoreName,
+  recordKey: string,
+  value: any[]
+): Promise<boolean> {
   try {
-    localStorage.setItem('bpa_attached_files', JSON.stringify(filesList));
-  } catch (e) {
-    console.warn("localStorage quota excedida ao salvar arquivos PDF. Todo o conteúdo foi mantido com sucesso no IndexedDB!");
-    // Remove bloated localStorage item to free space for other app utilities
-    try {
-      localStorage.removeItem('bpa_attached_files');
-    } catch (err) {}
+    const key = await getOrCreateDeviceKey(db);
+    const envelope = await encryptJSON(key, value);
+    const tx = db.transaction(storeName, 'readwrite');
+    tx.objectStore(storeName).put(envelope, recordKey);
+    await idbTransactionDone(tx);
+  } catch (err) {
+    console.warn('Falha ao migrar dados antigos para o formato criptografado:', err);
+    return false;
   }
+  removeLegacyLocalStorageCopy(storeName);
+  return true;
+}
+
+// Lê uma coleção distinguindo "sem dados" (found: false) de "dados vazios"
+// (found: true, value: []). Lança erro se houver dados salvos ilegíveis
+// (descriptografia/formato) — nesse caso nada é apagado nem sobrescrito, e o
+// chamador deve bloquear alterações para não destruir a base existente.
+async function loadEncryptedCollection(
+  storeName: MandadosStoreName,
+  recordKey: string
+): Promise<LoadCollectionResult> {
+  const db = await openMandadosDB();
+  try {
+    const stored = await idbRequest(
+      db.transaction(storeName, 'readonly').objectStore(storeName).get(recordKey)
+    );
+
+    if (isEncryptedEnvelope(stored)) {
+      const key = await getOrCreateDeviceKey(db);
+      const decoded = await decryptJSON(key, stored);
+      if (!Array.isArray(decoded)) {
+        throw new Error('Dados salvos em formato inesperado. Nenhum dado foi apagado.');
+      }
+      // A cópia criptografada é a fonte atual: limpar duplicata antiga.
+      removeLegacyLocalStorageCopy(storeName);
+      return { found: true, value: decoded };
+    }
+
+    if (Array.isArray(stored)) {
+      // Legado: texto puro direto no IndexedDB.
+      const migrated = await migratePlainCollection(db, storeName, recordKey, stored);
+      return migrated
+        ? { found: true, value: stored }
+        : { found: true, value: stored, warning: MIGRATION_PENDING_WARNING };
+    }
+
+    if (stored !== undefined) {
+      throw new Error('Dados salvos em formato desconhecido/corrompido. Nenhum dado foi apagado ou sobrescrito.');
+    }
+
+    // Sem registro no IndexedDB: procurar a cópia legada em localStorage.
+    let legacyRaw: string | null = null;
+    try {
+      legacyRaw = localStorage.getItem(LEGACY_LOCAL_STORAGE_KEYS[storeName]);
+    } catch {
+      legacyRaw = null;
+    }
+    if (legacyRaw === null) {
+      return { found: false, value: [] };
+    }
+
+    let legacyValue: unknown;
+    try {
+      legacyValue = JSON.parse(legacyRaw);
+    } catch {
+      throw new Error('Cópia antiga dos dados (localStorage) está corrompida e foi mantida sem alterações.');
+    }
+    if (!Array.isArray(legacyValue)) {
+      throw new Error('Cópia antiga dos dados (localStorage) está em formato inesperado e foi mantida sem alterações.');
+    }
+
+    // Migrar inclusive lista vazia: gravar o envelope de [] marca a base como
+    // existente-e-vazia, impedindo ressurreição em leituras futuras.
+    const migrated = await migratePlainCollection(db, storeName, recordKey, legacyValue);
+    return migrated
+      ? { found: true, value: legacyValue }
+      : { found: true, value: legacyValue, warning: MIGRATION_PENDING_WARNING };
+  } finally {
+    db.close();
+  }
+}
+
+// Data/idade de importação de um PDF anexado. Arquivos importados antes deste
+// campo existir não têm importedAt: mostrar como desconhecida, nunca inventar.
+function formatImportedAt(importedAt: unknown): string {
+  if (typeof importedAt !== 'string' || !importedAt) {
+    return 'Data de importação desconhecida';
+  }
+  const date = new Date(importedAt);
+  if (Number.isNaN(date.getTime())) {
+    return 'Data de importação desconhecida';
+  }
+  const formatted = date.toLocaleDateString('pt-BR');
+  const ageDays = Math.floor((Date.now() - date.getTime()) / 86400000);
+  if (ageDays <= 0) return `Importado em ${formatted} (hoje)`;
+  if (ageDays === 1) return `Importado em ${formatted} (ontem)`;
+  return `Importado em ${formatted} (há ${ageDays} dias)`;
 }
 
 interface BuscarMandadosProps {
@@ -195,70 +464,69 @@ interface BuscarMandadosProps {
 }
 
 export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
-  const [mandados, setMandados] = useState<Mandado[]>(() => {
-    try {
-      const saved = localStorage.getItem('bpa_mandados_db');
-      if (saved) {
-        const decoded = JSON.parse(saved);
-        if (Array.isArray(decoded) && decoded.length > 0) {
-          return decoded;
-        }
-      }
-    } catch (e) {
-      // ignore
-    }
-    return PRE_SEEDED_MANDADOS;
-  });
+  // Começa vazio e hidrata do IndexedDB criptografado (sem ler texto puro do
+  // localStorage na inicialização). Lista vazia salva é respeitada: base
+  // apagada não ressuscita de cópias antigas.
+  const [mandados, setMandados] = useState<Mandado[]>(PRE_SEEDED_MANDADOS);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
   // Multiple PDF attachments types & state
-  const [attachedFiles, setAttachedFiles] = useState<any[]>(() => {
-    try {
-      const saved = localStorage.getItem('bpa_attached_files');
-      if (saved) {
-        return JSON.parse(saved);
-      }
-    } catch (e) {
-      return [];
-    }
-    return [];
-  });
+  const [attachedFiles, setAttachedFiles] = useState<any[]>([]);
 
-  // Hydrate asynchronously from IndexedDB on component mount
+  // Estado da base local: alterações só são permitidas após a leitura inicial
+  // (storageReady) e são bloqueadas se a leitura/descriptografia falhar
+  // (storageBlocked), para nunca sobrescrever dados existentes ilegíveis.
+  const [storageReady, setStorageReady] = useState(false);
+  const [storageBlocked, setStorageBlocked] = useState(false);
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
+
+  // Hydrate asynchronously from encrypted IndexedDB on component mount
   useEffect(() => {
     let isMounted = true;
     async function loadDataFromStorage() {
+      const warnings: string[] = [];
+      let blocked = false;
+
       try {
-        const db = await openMandadosDB();
-
-        // 1. Mandados
-        const mandadosTx = db.transaction('mandados', 'readonly');
-        const mandadosReq = mandadosTx.objectStore('mandados').get('current_mandados');
-        mandadosReq.onsuccess = () => {
-          if (!isMounted) return;
-          if (mandadosReq.result && Array.isArray(mandadosReq.result) && mandadosReq.result.length > 0) {
-            setMandados(mandadosReq.result);
-          } else if (mandados.length > 0) {
-            saveMandadosToStorage(mandados);
-          }
-        };
-
-        // 2. Attached PDF Files
-        const filesTx = db.transaction('attached_files', 'readonly');
-        const filesReq = filesTx.objectStore('attached_files').get('current_attached_files');
-        filesReq.onsuccess = () => {
-          if (!isMounted) return;
-          if (filesReq.result && Array.isArray(filesReq.result) && filesReq.result.length > 0) {
-            setAttachedFiles(filesReq.result);
-          } else if (attachedFiles.length > 0) {
-            saveAttachedFilesToStorage(attachedFiles);
-          }
-        };
+        const result = await loadEncryptedCollection('mandados', 'current_mandados');
+        if (isMounted && result.found) {
+          setMandados(result.value);
+        }
+        if (result.warning) warnings.push(result.warning);
       } catch (err) {
-        console.warn("Aviso na inicialização do armazenamento IndexedDB:", err);
+        console.error('Falha ao ler mandados salvos:', err);
+        blocked = true;
+        warnings.push(
+          'Não foi possível ler/descriptografar os mandados salvos neste aparelho. ' +
+          'Nenhum dado foi apagado; para não sobrescrever a base existente, ' +
+          'importação, exclusão e exportação estão bloqueadas nesta sessão.'
+        );
       }
+
+      try {
+        const result = await loadEncryptedCollection('attached_files', 'current_attached_files');
+        if (isMounted && result.found) {
+          setAttachedFiles(result.value);
+        }
+        if (result.warning) warnings.push(result.warning);
+      } catch (err) {
+        console.error('Falha ao ler arquivos PDF salvos:', err);
+        blocked = true;
+        warnings.push(
+          'Não foi possível ler/descriptografar os PDFs importados salvos neste aparelho. ' +
+          'Nenhum dado foi apagado; para não sobrescrever a base existente, ' +
+          'importação, exclusão e exportação estão bloqueadas nesta sessão.'
+        );
+      }
+
+      if (!isMounted) return;
+      if (warnings.length > 0) {
+        setStorageWarning(warnings.join(' '));
+      }
+      setStorageBlocked(blocked);
+      setStorageReady(true);
     }
 
     loadDataFromStorage();
@@ -273,7 +541,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
   const [parsedWarrants, setParsedWarrants] = useState<Mandado[]>([]);
   const [dragOver, setDragOver] = useState(false);
 
-  // Load PDF.js dynamically with local offline vendor fallback
+  // PDF.js somente local (public/vendor/pdfjs, precache do PWA)
   const loadPdfJs = (): Promise<any> => {
     return new Promise((resolve, reject) => {
       if ((window as any).pdfjsLib) {
@@ -281,7 +549,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
         return;
       }
       const script = document.createElement('script');
-      // Use local bundled vendor script for 100% offline execution without internet
+      // Cópia local do PDF.js: leitura de PDF sem depender de internet
       script.src = '/vendor/pdfjs/pdf.min.js';
       script.async = true;
       script.onload = () => {
@@ -290,17 +558,10 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
         resolve(pdfjsLib);
       };
       script.onerror = () => {
-        // Fallback to CDN if local fails
-        const fallbackScript = document.createElement('script');
-        fallbackScript.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
-        fallbackScript.async = true;
-        fallbackScript.onload = () => {
-          const pdfjsLib = (window as any).pdfjsLib;
-          pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-          resolve(pdfjsLib);
-        };
-        fallbackScript.onerror = () => reject(new Error("Erro ao carregar o motor PDF (PDF.js)"));
-        document.head.appendChild(fallbackScript);
+        // Sem fallback por CDN: o leitor de PDF é local (vendor/pdfjs,
+        // no precache) para a busca em PDFs importados funcionar offline.
+        // Se ele falhar, avisa em vez de depender de internet em campo.
+        reject(new Error("Não foi possível carregar o leitor de PDF local do aplicativo. Feche e reabra o aplicativo com internet uma vez para restaurar os arquivos, depois tente importar de novo."));
       };
       document.head.appendChild(script);
     });
@@ -397,6 +658,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
   };
 
   const handleMultipleCustomPdfUploads = async (files: FileList | File[]) => {
+    if (!ensureStorageWritable()) return;
     setIsParsingPdf(true);
     setParseProgress("Preparando motor PDF.js decodificador...");
     
@@ -673,6 +935,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
         const newFileObj = {
           id: `file-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
           name: file.name,
+          importedAt: new Date().toISOString(),
           pages: pagesData,
           extractedWarrants
         };
@@ -694,14 +957,17 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
     }
 
     setAttachedFiles(newAttachedFiles);
-    saveAttachedFilesToStorage(newAttachedFiles);
-    
     const mergedList = Array.from(currentMap.values());
-    saveMandadosToStorage(mergedList);
     setMandados(mergedList);
 
+    // Aguardar a gravação criptografada antes de anunciar sucesso.
+    const savedFiles = await persistWithWarning(() => saveAttachedFilesToStorage(newAttachedFiles));
+    const savedMandados = await persistWithWarning(() => saveMandadosToStorage(mergedList));
+
     setIsParsingPdf(false);
-    showToast(`Concluído! ${files.length} arquivo(s) carregados com ${totalExtracted} mandados encontrados.`);
+    if (savedFiles && savedMandados) {
+      showToast(`Concluído! ${files.length} arquivo(s) carregados com ${totalExtracted} mandados encontrados.`);
+    }
   };
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -734,41 +1000,50 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
     }
   };
 
-  const handleDeleteAttachedFile = (fileId: string) => {
+  const handleDeleteAttachedFile = async (fileId: string) => {
+    if (!ensureStorageWritable()) return;
     const fileToDelete = attachedFiles.find(f => f.id === fileId);
     if (!fileToDelete) return;
-    
+
     const updatedFiles = attachedFiles.filter(f => f.id !== fileId);
     setAttachedFiles(updatedFiles);
-    saveAttachedFilesToStorage(updatedFiles);
-    
-    // Also remove warrants parsed from that file if they are in public state and local storage
-    const warrantsToKeep = mandados.filter(m => 
-      !fileToDelete.extractedWarrants.some((del: Mandado) => del.numeroMandado === m.numeroMandado)
+
+    // Also remove warrants parsed from that file from state and storage
+    const extractedFromFile: Mandado[] = Array.isArray(fileToDelete.extractedWarrants)
+      ? fileToDelete.extractedWarrants
+      : [];
+    const warrantsToKeep = mandados.filter(m =>
+      !extractedFromFile.some((del: Mandado) => del.numeroMandado === m.numeroMandado)
     );
     setMandados(warrantsToKeep);
-    saveMandadosToStorage(warrantsToKeep);
-    
-    showToast(`Arquivo "${fileToDelete.name}" e seus registros foram excluídos!`);
+
+    const savedFiles = await persistWithWarning(() => saveAttachedFilesToStorage(updatedFiles));
+    const savedMandados = await persistWithWarning(() => saveMandadosToStorage(warrantsToKeep));
+    if (savedFiles && savedMandados) {
+      showToast(`Arquivo "${fileToDelete.name}" e seus registros foram excluídos!`);
+    }
   };
 
-  const confirmImportWarrants = () => {
+  const confirmImportWarrants = async () => {
     if (parsedWarrants.length === 0) return;
+    if (!ensureStorageWritable()) return;
     const currentMap = new Map<string, Mandado>(mandados.map(w => [w.numeroMandado, w]));
     let insertedCount = 0;
-    
+
     parsedWarrants.forEach(w => {
       if (!currentMap.has(w.numeroMandado)) {
         currentMap.set(w.numeroMandado, w);
         insertedCount++;
       }
     });
-    
+
     const merged = Array.from(currentMap.values());
-    saveMandadosToStorage(merged);
     setMandados(merged);
     setParsedWarrants([]);
-    showToast(`Operação concluída: ${insertedCount} novos mandados adicionados off-line!`);
+    const saved = await persistWithWarning(() => saveMandadosToStorage(merged));
+    if (saved) {
+      showToast(`Operação concluída: ${insertedCount} novos mandados adicionados à base local!`);
+    }
   };
 
   // States for adding a custom warrant in field
@@ -799,8 +1074,38 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
     setTimeout(() => setToastMsg(null), 3000);
   };
 
-  const handleAddWarrant = (e: React.FormEvent) => {
+  // Alterações na base só depois da leitura inicial e nunca quando a leitura
+  // falhou (storageBlocked): gravar por cima destruiria dados existentes que
+  // apenas não puderam ser descriptografados/lidos nesta sessão.
+  const ensureStorageWritable = (): boolean => {
+    if (!storageReady) {
+      showToast('Aguarde o carregamento da base local...');
+      return false;
+    }
+    if (storageBlocked) {
+      showToast('Base local protegida: a leitura falhou e alterações estão bloqueadas para não apagar dados existentes.');
+      return false;
+    }
+    return true;
+  };
+
+  // Grava aguardando a transação criptografada; em caso de falha avisa o
+  // usuário (os dados anteriores permanecem gravados) e retorna false para o
+  // chamador não anunciar sucesso indevidamente.
+  const persistWithWarning = async (save: () => Promise<void>): Promise<boolean> => {
+    try {
+      await save();
+      return true;
+    } catch (err) {
+      console.error('Falha ao salvar dados criptografados:', err);
+      showToast('Falha ao gravar no aparelho: a alteração pode não persistir ao reabrir o app. Os dados anteriores foram mantidos.');
+      return false;
+    }
+  };
+
+  const handleAddWarrant = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!ensureStorageWritable()) return;
     if (!newMandado.nome || !newMandado.numeroMandado) {
       showToast("Insira o nome completo e número do mandado!");
       return;
@@ -825,8 +1130,8 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
     };
 
     const updated = [created, ...mandados];
-    saveMandadosToStorage(updated);
     setMandados(updated);
+    const saved = await persistWithWarning(() => saveMandadosToStorage(updated));
     setShowAddForm(false);
     setNewMandado({
       nome: '',
@@ -844,47 +1149,78 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
       observacoes: '',
       gravidade: 'Média'
     });
-    showToast("Mandando salvo na base local offline!");
+    if (saved) {
+      showToast("Mandado salvo na base local!");
+    }
   };
 
-  const handleDeleteWarrant = (id: string, e: React.MouseEvent) => {
+  const handleDeleteWarrant = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (!ensureStorageWritable()) return;
     if (confirm("Deseja realmente remover este mandado da base do smartphone?")) {
       const updated = mandados.filter(item => item.id !== id);
-      saveMandadosToStorage(updated);
       setMandados(updated);
-      showToast("Mandado de prisão removido com sucesso!");
+      const saved = await persistWithWarning(() => saveMandadosToStorage(updated));
+      if (saved) {
+        showToast("Mandado de prisão removido com sucesso!");
+      }
     }
   };
 
-  const handleResetDB = () => {
-    if (confirm("Deseja restaurar os dados de mandados iniciais pré-definidos do sistema?")) {
-      saveMandadosToStorage(PRE_SEEDED_MANDADOS);
+  const handleResetDB = async () => {
+    if (!ensureStorageWritable()) return;
+    if (confirm("Deseja restaurar os dados de mandados iniciais pré-definidos do sistema? A base local atual de mandados será substituída.")) {
       setMandados(PRE_SEEDED_MANDADOS);
-      showToast("Base de dados restaurada com sucesso!");
+      const saved = await persistWithWarning(() => saveMandadosToStorage(PRE_SEEDED_MANDADOS));
+      if (saved) {
+        showToast("Base de dados restaurada com sucesso!");
+      }
     }
   };
 
+  // Exportação em JSON PURO, sem criptografia: o nome do arquivo e o aviso
+  // deixam isso explícito para ninguém tratar o arquivo como protegido.
   const handleExportJSON = () => {
+    if (!storageReady) {
+      showToast('Aguarde o carregamento da base local...');
+      return;
+    }
+    if (storageBlocked) {
+      showToast('Exportação bloqueada: a base local não pôde ser lida nesta sessão.');
+      return;
+    }
+    const confirmed = confirm(
+      'ATENÇÃO: o arquivo exportado NÃO é criptografado e contém dados pessoais ' +
+      'sensíveis (nome, CPF, filiação etc.) em texto puro. Qualquer pessoa com ' +
+      'acesso ao arquivo poderá lê-lo. Guarde-o em local seguro e apague após o ' +
+      'uso. Deseja continuar?'
+    );
+    if (!confirmed) return;
     const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(mandados, null, 2));
     const dlAnchorElem = document.createElement('a');
     dlAnchorElem.setAttribute("href", dataStr);
-    dlAnchorElem.setAttribute("download", `mandados_cripto_${Date.now()}.json`);
+    dlAnchorElem.setAttribute("download", `mandados_SEM_CRIPTOGRAFIA_dados_pessoais_${Date.now()}.json`);
     dlAnchorElem.click();
-    showToast("Mandados exportados com sucesso!");
+    showToast("Arquivo exportado SEM criptografia. Proteja-o!");
   };
 
+  // Importação aceita o formato antigo (array JSON puro, inclusive arquivos
+  // 'mandados_cripto_*.json' exportados por versões anteriores). Os dados
+  // importados são gravados já criptografados no aparelho.
   const handleImportJSON = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!ensureStorageWritable()) return;
     const fileReader = new FileReader();
     if (e.target.files && e.target.files[0]) {
       fileReader.readAsText(e.target.files[0], "UTF-8");
-      fileReader.onload = (event) => {
+      fileReader.onload = async (event) => {
         try {
           const parsed = JSON.parse(event.target?.result as string);
           if (Array.isArray(parsed)) {
-            saveMandadosToStorage(parsed);
             setMandados(parsed);
-            showToast(`Sincronizados ${parsed.length} mandados locais com sucesso!`);
+            const saved = await persistWithWarning(() => saveMandadosToStorage(parsed));
+            if (saved) {
+              showToast(`Sincronizados ${parsed.length} mandados locais com sucesso!`);
+            }
           } else {
             showToast("Estrutura de arquivo JSON corrompida ou inválida!");
           }
@@ -1042,6 +1378,10 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
   });
 
   const handleAbrirPortal = () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      showToast('Não foi possível abrir o Portal BNMP agora. Verifique a conexão e tente novamente; a busca nos PDFs já importados continua disponível.');
+      return;
+    }
     window.open('https://portalbnmp.cnj.jus.br/#/pesquisa-peca', '_blank', 'noopener,noreferrer');
   };
 
@@ -1054,7 +1394,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
             initial={{ opacity: 0, y: -50, scale: 0.9 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, scale: 0.9 }}
-            className="fixed top-5 left-1/2 -translate-x-1/2 z-[999] bg-emerald-600 border border-emerald-500 text-white px-5 py-2.5 rounded-full shadow-lg flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-center font-mono"
+            className="fixed top-5 left-1/2 -translate-x-1/2 z-[999] max-w-[92vw] bg-emerald-600 border border-emerald-500 text-white px-5 py-2.5 rounded-2xl shadow-lg flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-center font-mono"
           >
             <UserCheck className="w-4 h-4 text-white animate-pulse" />
             <span>{toastMsg}</span>
@@ -1081,20 +1421,32 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
         </h1>
       </div>
 
+      {/* Aviso persistente da base local (leitura/migração) */}
+      {storageWarning && (
+        <div className="bg-amber-50 border border-amber-300 text-amber-900 p-4 rounded-2xl mb-5 flex items-start gap-3 shadow-sm">
+          <AlertTriangle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+          <p className="text-xs font-semibold leading-relaxed">{storageWarning}</p>
+        </div>
+      )}
+
+      {!storageReady && (
+        <div className="flex items-center justify-center gap-2 py-3 bg-military-800 border border-military-750 rounded-2xl mb-5">
+          <div className="w-4 h-4 border border-military-500 border-t-transparent rounded-full animate-spin" />
+          <span className="text-xs text-military-500 font-mono font-bold uppercase tracking-wider">
+            Carregando base local criptografada...
+          </span>
+        </div>
+      )}
+
       {/* Portal Nacional BNMP – Consulta de CPF Online no CNJ */}
       <div className="bg-red-50/50 border border-red-200/80 p-5 rounded-2xl mb-5 shadow-sm relative overflow-hidden">
-        <div className="absolute top-0 right-0 bg-red-100 text-red-700/90 border-l border-b border-red-200 px-3 py-1 rounded-bl-xl text-[10px] font-mono font-bold uppercase tracking-wider flex items-center gap-1.5">
-          <span className="w-2 h-2 bg-red-500 rounded-full" />
-          Conexão Externa
-        </div>
-
         <div className="flex items-start gap-3 mb-3">
           <div className="p-2 bg-red-100 border border-red-150 rounded-xl text-red-700">
             <ShieldAlert size={20} />
           </div>
           <div>
             <h2 className="text-sm font-black text-red-950 uppercase tracking-wider">
-              CONSULTAR PORTAL BNMP ONLINE (CNJ)
+              CONSULTAR PORTAL BNMP (CNJ)
             </h2>
             <p className="text-xs text-red-700 uppercase font-mono mt-0.5 leading-tight font-semibold">
               Acesso direto ao site oficial
@@ -1125,7 +1477,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
       <div className="bg-military-800 border border-military-750 p-5 rounded-2xl mb-5 shadow-sm relative overflow-hidden">
         <div className="absolute top-0 right-0 bg-emerald-100 text-emerald-800 border-l border-b border-emerald-200 px-3 py-1 rounded-bl-xl text-[10px] font-mono font-black uppercase tracking-wider flex items-center gap-1.5">
           <span className="w-2 h-2 bg-emerald-500 rounded-full animate-pulse" />
-          100% OFF-LINE
+          BUSCA LOCAL
         </div>
 
         <div className="flex items-start gap-3 mb-3">
@@ -1163,21 +1515,26 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
             className="w-full bg-military-500 hover:bg-military-450 text-white active:scale-[0.98] border border-military-750 transition-all font-black text-xs sm:text-sm py-3.5 px-3 rounded-xl uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer shadow-sm text-center leading-tight hover:border-military-500"
           >
             <Database size={15} className="text-white flex-shrink-0" />
-            <span>SELECIONAR ARQUIVO .PDF PARA BUSCAR OFF-LINE</span>
+            <span>SELECIONAR ARQUIVO .PDF DE MANDADOS</span>
           </button>
         ) : (
           <div className="space-y-2 mt-2">
             <span className="text-xs font-mono font-bold text-military-500 uppercase tracking-wider block">
               Documentos Anexados:
             </span>
-            <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+            <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
               {attachedFiles.map((f) => (
                 <div key={f.id} className="flex items-center justify-between px-3 py-2.5 bg-military-900 border border-military-750 rounded-xl gap-3">
-                  <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <FileText className="w-4 h-4 text-military-500 flex-shrink-0" />
-                    <span className="text-xs font-mono font-bold text-military-400 uppercase truncate" title={f.name}>
-                      {f.name}
-                    </span>
+                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                    <FileText className="w-4 h-4 text-military-500 flex-shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <span className="block text-xs font-mono font-bold text-military-400 uppercase truncate" title={f.name}>
+                        {f.name}
+                      </span>
+                      <span className="block text-[11px] font-mono text-military-500">
+                        {formatImportedAt(f.importedAt)}
+                      </span>
+                    </div>
                   </div>
                   <button
                     type="button"
@@ -1190,6 +1547,15 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
                 </div>
               ))}
             </div>
+
+            <p className="text-[11px] text-amber-700 font-semibold leading-relaxed flex items-start gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+              <span>
+                Confira a atualidade da base: mandados podem ter sido cumpridos ou
+                revogados após a importação. Confirme no Portal BNMP antes de
+                qualquer abordagem.
+              </span>
+            </p>
 
             <button
               type="button"
@@ -1428,7 +1794,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
                           <div className="mt-1">
                             <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-black uppercase tracking-wider border shadow-xs ${
                               item.situacao?.toUpperCase().includes('CUMPRIDO')
-                                ? 'bg-blue-100 text-blue-950 border-blue-400'
+                                ? 'bg-blue-100 text-blue-950 border-sky-500'
                                 : item.situacao?.toUpperCase().includes('REVOGADO')
                                 ? 'bg-amber-100 text-amber-950 border-amber-400'
                                 : 'bg-emerald-100 text-emerald-950 border-emerald-400'
@@ -1625,7 +1991,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
             <UserCheck className="w-9 h-9 text-military-500/40 mx-auto mb-2" />
             <p className="text-xs font-bold text-military-400 uppercase tracking-wider mb-1">Nenhum registro encontrado</p>
             <p className="text-xs text-military-500 max-w-xs mx-auto leading-normal uppercase font-medium">
-              Sem resultados na pesquisa off-line. Altere os termos da busca ou carregue novas certidões de mandado.
+              Sem resultados nesta pesquisa. Altere os termos da busca ou carregue novas certidões de mandado.
             </p>
           </div>
         )}

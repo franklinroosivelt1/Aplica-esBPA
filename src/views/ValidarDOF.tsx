@@ -1,9 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import {
   ChevronLeft,
   ExternalLink,
   ShieldCheck,
-  WifiOff,
+  AlertCircle,
   Copy,
   Check,
   Globe,
@@ -17,23 +17,20 @@ interface ValidarDOFProps {
 const IBAMA_DOF_URL = 'https://dof.ibama.gov.br/autenticidade/';
 
 export default function ValidarDOF({ onBack, offlineMode }: ValidarDOFProps) {
-  const [isOnline, setIsOnline] = useState<boolean>(() =>
-    typeof navigator !== 'undefined' ? navigator.onLine && !offlineMode : !offlineMode
-  );
   const [copied, setCopied] = useState(false);
+  // Sem indicador permanente de conectividade: o retorno aparece só se a
+  // ação de abrir a consulta não puder ser concluída.
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const syncStatus = () => {
-      setIsOnline(typeof navigator !== 'undefined' ? navigator.onLine && !offlineMode : !offlineMode);
-    };
-    syncStatus();
-    window.addEventListener('online', syncStatus);
-    window.addEventListener('offline', syncStatus);
-    return () => {
-      window.removeEventListener('online', syncStatus);
-      window.removeEventListener('offline', syncStatus);
-    };
-  }, [offlineMode]);
+  const handleOpenConsulta = () => {
+    const online = typeof navigator !== 'undefined' ? navigator.onLine && !offlineMode : !offlineMode;
+    if (!online) {
+      setActionError('Não foi possível abrir a consulta do IBAMA agora. Verifique a conexão e tente novamente.');
+      return;
+    }
+    setActionError(null);
+    window.open(IBAMA_DOF_URL, '_blank', 'noopener,noreferrer');
+  };
 
   const handleCopyUrl = async () => {
     try {
@@ -66,16 +63,6 @@ export default function ValidarDOF({ onBack, offlineMode }: ValidarDOFProps) {
             VALIDAR DOF
           </h1>
         </div>
-
-        {/* Offline Warning */}
-        {!isOnline && (
-          <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 flex items-center gap-3 text-amber-900 shadow-sm">
-            <WifiOff className="w-5 h-5 text-amber-700 shrink-0" />
-            <span className="text-xs font-bold uppercase tracking-wide">
-              Sem conexão — Conecte-se à internet para consultar no IBAMA
-            </span>
-          </div>
-        )}
 
         {/* Portal IBAMA Card */}
         <div className="bg-military-800 border border-military-750 p-5 rounded-2xl shadow-sm relative overflow-hidden space-y-4">
@@ -119,16 +106,23 @@ export default function ValidarDOF({ onBack, offlineMode }: ValidarDOFProps) {
             </div>
           </div>
 
-          {/* Primary Action Link */}
-          <a
-            href={IBAMA_DOF_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="w-full bg-military-500 hover:bg-military-450 active:scale-[0.99] transition-all text-white font-black text-xs sm:text-sm py-3.5 px-4 rounded-xl uppercase tracking-wider flex items-center justify-center gap-2 shadow-sm"
+          {/* Primary Action */}
+          <button
+            type="button"
+            onClick={handleOpenConsulta}
+            className="w-full bg-military-500 hover:bg-military-450 active:scale-[0.99] transition-all text-white font-black text-xs sm:text-sm py-3.5 px-4 rounded-xl uppercase tracking-wider flex items-center justify-center gap-2 shadow-sm cursor-pointer"
+            id="btn-abrir-consulta-dof"
           >
             <ExternalLink className="w-4 h-4 text-white shrink-0" />
             <span>Acessar Consulta DOF (IBAMA)</span>
-          </a>
+          </button>
+
+          {actionError && (
+            <div role="alert" className="bg-amber-50 border border-amber-300 rounded-xl p-3 flex items-start gap-2.5 text-amber-900">
+              <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <span className="text-xs font-semibold leading-relaxed">{actionError}</span>
+            </div>
+          )}
 
           {/* URL Display & Copy */}
           <div className="flex items-center justify-between gap-2 bg-military-900 border border-military-750 rounded-xl px-3 py-2">

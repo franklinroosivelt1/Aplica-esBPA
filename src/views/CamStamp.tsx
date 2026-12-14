@@ -21,32 +21,140 @@ import {
   Copy,
   ExternalLink
 } from 'lucide-react';
-import { decimalToDMS, decimalToUTM } from '../utils/coords';
-import { CameraSettings, DEFAULT_SETTINGS, CoordFormat, InfoPosition, FontSize } from '../types/settings';
+import { assessGpsFix, decimalToDMS, decimalToUTM } from '../utils/coords';
+import { isNativeApp, savePhotoToGallery } from '../utils/native';
+import { captureSaveOutcome, photoFilename, type PublicGalleryStatus } from '../utils/photoSave';
+import {
+  CameraSettings,
+  CoordFormat,
+  InfoPosition,
+  FONT_SIZE_OPTIONS,
+  normalizeCameraSettings,
+} from '../types/settings';
 
 interface CamStampProps {
   onBack: () => void;
 }
 
+interface GalleryPhoto {
+  id: string;
+  url: string;
+  timestamp: string;
+  // Internal ordering key (newest first). Optional so photos migrated from the
+  // old localStorage format ({ id, url, timestamp }) remain valid.
+  savedAt?: number;
+}
+
+// --- IndexedDB gallery storage (BpaCamStampDB / gallery, keyPath: id) ---
+// The full gallery lives here with no item limit. Writes resolve only when the
+// transaction completes, so callers know the photo was really persisted.
+const GALLERY_DB_NAME = 'BpaCamStampDB';
+const GALLERY_STORE = 'gallery';
+const LEGACY_GALLERY_KEY = 'bpa_camera_gallery';
+
+function openGalleryDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (!('indexedDB' in window)) {
+      reject(new Error('IndexedDB indisponível neste navegador.'));
+      return;
+    }
+    const request = indexedDB.open(GALLERY_DB_NAME, 1);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(GALLERY_STORE)) {
+        db.createObjectStore(GALLERY_STORE, { keyPath: 'id' });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error('Erro ao abrir o banco da galeria.'));
+  });
+}
+
+async function idbGalleryGetAll(): Promise<GalleryPhoto[]> {
+  const db = await openGalleryDb();
+  try {
+    return await new Promise<GalleryPhoto[]>((resolve, reject) => {
+      const request = db.transaction(GALLERY_STORE, 'readonly').objectStore(GALLERY_STORE).getAll();
+      request.onsuccess = () => resolve((request.result ?? []) as GalleryPhoto[]);
+      request.onerror = () => reject(request.error ?? new Error('Erro ao ler a galeria.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function idbGalleryPutMany(photos: GalleryPhoto[]): Promise<void> {
+  if (photos.length === 0) return;
+  const db = await openGalleryDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(GALLERY_STORE, 'readwrite');
+      const store = tx.objectStore(GALLERY_STORE);
+      photos.forEach(photo => store.put(photo));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Erro ao salvar na galeria.'));
+      tx.onabort = () => reject(tx.error ?? new Error('Gravação na galeria cancelada.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function idbGalleryDelete(id: string): Promise<void> {
+  const db = await openGalleryDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(GALLERY_STORE, 'readwrite');
+      tx.objectStore(GALLERY_STORE).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Erro ao excluir da galeria.'));
+      tx.onabort = () => reject(tx.error ?? new Error('Exclusão na galeria cancelada.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+const gallerySortKey = (photo: GalleryPhoto): number =>
+  typeof photo.savedAt === 'number' ? photo.savedAt : (parseInt(photo.id, 10) || 0);
+
+const sortGalleryNewestFirst = (photos: GalleryPhoto[]): GalleryPhoto[] =>
+  [...photos].sort((a, b) => gallerySortKey(b) - gallerySortKey(a));
+
 export default function CamStamp({ onBack }: CamStampProps) {
   const [hasPermission, setHasPermission] = useState<boolean | null>(null);
-  const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(null);
+  // Posição com precisão (±m) e instante da leitura, para mostrar a idade
+  // do GPS e avisar antes de capturar com sinal velho/impreciso/ausente.
+  const [coords, setCoords] = useState<{ lat: number; lng: number; accuracy: number | null; fixAt: number } | null>(null);
+  const [gpsError, setGpsError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [pendingGpsWarning, setPendingGpsWarning] = useState<string[] | null>(null);
   const [timestamp, setTimestamp] = useState<string>(() => new Date().toLocaleString('pt-BR'));
   const [settings, setSettings] = useState<CameraSettings>(() => {
-    const saved = localStorage.getItem('bpa_camera_settings');
-    return saved ? JSON.parse(saved) : DEFAULT_SETTINGS;
+    try {
+      const saved = localStorage.getItem('bpa_camera_settings');
+      return normalizeCameraSettings(saved ? JSON.parse(saved) : null);
+    } catch {
+      return normalizeCameraSettings(null);
+    }
   });
   const [showSettings, setShowSettings] = useState(false);
   const [showGallery, setShowGallery] = useState(false);
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
   const [sharingPhotoUrl, setSharingPhotoUrl] = useState<string | null>(null);
-  const [gallery, setGallery] = useState<{ id: string; url: string; timestamp: string }[]>(() => {
-    const saved = localStorage.getItem('bpa_camera_gallery');
-    return saved ? JSON.parse(saved) : [];
-  });
+  const [gallery, setGallery] = useState<GalleryPhoto[]>([]);
   const [isCapturing, setIsCapturing] = useState(false);
-  const [isSimulated, setIsSimulated] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [galleryError, setGalleryError] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Confirmação discreta da captura; fotos em sequência renovam o prazo em
+  // vez de um temporizador antigo apagar a confirmação da foto nova.
+  const showToast = useCallback((message: string, durationMs = 2200) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToastMsg(message);
+    toastTimerRef.current = setTimeout(() => setToastMsg(null), durationMs);
+  }, []);
   
   const [zoom, setZoom] = useState<number>(1);
   const zoomRef = useRef<number>(1);
@@ -112,6 +220,19 @@ export default function CamStamp({ onBack }: CamStampProps) {
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  // Incremented on every start/cleanup so a late getUserMedia resolution from a
+  // superseded attempt (retry, unmount) stops its tracks instead of leaking.
+  const cameraAttemptRef = useRef(0);
+  const deletedPhotoIdsRef = useRef<Set<string>>(new Set());
+  // Serializes gallery writes so a delete can never be undone by a slower
+  // capture/migration write landing after it.
+  const galleryWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+  const enqueueGalleryWrite = (write: () => Promise<void>): Promise<void> => {
+    const queued = galleryWriteChainRef.current.catch(() => undefined).then(write);
+    galleryWriteChainRef.current = queued.catch(() => undefined);
+    return queued;
+  };
 
   // Persistence
   useEffect(() => {
@@ -119,58 +240,176 @@ export default function CamStamp({ onBack }: CamStampProps) {
       localStorage.setItem('bpa_camera_settings', JSON.stringify(settings));
     } catch (e) {
       console.warn("localStorage setItem failed:", e);
+      setGalleryError('Não foi possível salvar os ajustes da câmera neste aparelho (armazenamento cheio ou indisponível).');
     }
   }, [settings]);
 
+  // Load the full gallery from IndexedDB, migrating any photos still in the old
+  // localStorage format. The legacy key is removed only after every legacy photo
+  // is confirmed written to IndexedDB; on any failure the legacy copy is kept
+  // and the user is warned, so no photo is lost silently.
   useEffect(() => {
-    // Limit saved gallery size in localStorage to prevent QuotaExceededError and keep synchronous loading fast on low-spec phones
-    try {
-      const limitedGallery = gallery.slice(0, 8);
-      localStorage.setItem('bpa_camera_gallery', JSON.stringify(limitedGallery));
-    } catch (e) {
+    let cancelled = false;
+    (async () => {
+      let legacyPhotos: GalleryPhoto[] = [];
+      let legacyRaw: string | null = null;
+      let legacyParseFailed = false;
       try {
-        const smallerGallery = gallery.slice(0, 4);
-        localStorage.setItem('bpa_camera_gallery', JSON.stringify(smallerGallery));
-      } catch (err2) {
-        console.warn("localStorage quota exceeded:", err2);
-      }
-    }
-  }, [gallery]);
-
-  useEffect(() => {
-    let activeStream: MediaStream | null = null;
-    async function startCamera() {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ 
-          video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } } 
-        });
-        activeStream = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          videoRef.current.play().catch(err => console.error("Video play error:", err));
+        legacyRaw = localStorage.getItem(LEGACY_GALLERY_KEY);
+        if (legacyRaw) {
+          const parsed = JSON.parse(legacyRaw);
+          if (Array.isArray(parsed)) {
+            legacyPhotos = parsed.filter(
+              (item): item is GalleryPhoto =>
+                !!item && typeof item.id === 'string' && typeof item.url === 'string'
+            ).map(item => ({
+              id: item.id,
+              url: item.url,
+              timestamp: typeof item.timestamp === 'string' ? item.timestamp : '',
+              savedAt: typeof item.savedAt === 'number' ? item.savedAt : undefined,
+            }));
+          } else {
+            legacyParseFailed = true;
+          }
         }
-        setHasPermission(true);
-        setIsSimulated(false);
-      } catch (err) {
-        console.error("Camera error, fallback to simulated view:", err);
-        // Fallback to beautiful simulated 1x camera proportion scene so it is always functional!
-        setHasPermission(true);
-        setIsSimulated(true);
+      } catch (e) {
+        console.warn('Erro ao ler galeria antiga (localStorage):', e);
+        legacyParseFailed = true;
       }
-    }
 
+      try {
+        const storedPhotos = (await idbGalleryGetAll()).filter(
+          item => !!item && typeof item.id === 'string' && typeof item.url === 'string'
+        );
+        const storedIds = new Set(storedPhotos.map(photo => photo.id));
+        // Preserve the old newest-first order for migrated photos.
+        const migrationBase = Date.now();
+        const toMigrate = legacyPhotos
+          .filter(photo => !storedIds.has(photo.id) && !deletedPhotoIdsRef.current.has(photo.id))
+          .map((photo, index) => ({
+            ...photo,
+            // Legacy ids are capture timestamps; keep the real age/order.
+            savedAt: typeof photo.savedAt === 'number'
+              ? photo.savedAt
+              : (parseInt(photo.id, 10) || migrationBase - index),
+          }));
+        if (toMigrate.length > 0) {
+          await enqueueGalleryWrite(() => idbGalleryPutMany(toMigrate));
+        }
+        // Migration confirmed in IndexedDB: the legacy copy can go. A corrupt
+        // legacy value is kept untouched for possible recovery.
+        if (legacyRaw && !legacyParseFailed) {
+          try {
+            localStorage.removeItem(LEGACY_GALLERY_KEY);
+          } catch (e) {
+            console.warn('Erro ao remover galeria antiga (localStorage):', e);
+          }
+        }
+        if (cancelled) return;
+        const loaded = sortGalleryNewestFirst([...storedPhotos, ...toMigrate]);
+        // Merge with anything captured while loading instead of overwriting it.
+        setGallery(prev => {
+          const loadedIds = new Set(loaded.map(photo => photo.id));
+          const fresh = prev.filter(
+            photo => !loadedIds.has(photo.id) && !deletedPhotoIdsRef.current.has(photo.id)
+          );
+          return sortGalleryNewestFirst([
+            ...loaded.filter(photo => !deletedPhotoIdsRef.current.has(photo.id)),
+            ...fresh,
+          ]);
+        });
+        if (legacyParseFailed) {
+          setGalleryError('A galeria antiga salva neste aparelho está ilegível e não pôde ser migrada. Ela foi mantida sem alteração.');
+        }
+      } catch (e) {
+        console.error('Erro ao carregar/migrar a galeria (IndexedDB):', e);
+        if (cancelled) return;
+        // Keep showing whatever the legacy copy has; nothing is deleted.
+        if (legacyPhotos.length > 0) {
+          setGallery(prev => {
+            const prevIds = new Set(prev.map(photo => photo.id));
+            return sortGalleryNewestFirst([
+              ...prev,
+              ...legacyPhotos.filter(photo => !prevIds.has(photo.id)),
+            ]);
+          });
+        }
+        setGalleryError('Não foi possível abrir a galeria salva neste aparelho. Fotos novas podem não ficar salvas na galeria — baixe/compartilhe as importantes.');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Real camera only: if getUserMedia fails there is no simulated fallback —
+  // capture stays blocked and an error screen offers retry/back.
+  const startCamera = useCallback(async () => {
+    const attempt = ++cameraAttemptRef.current;
+    setHasPermission(null);
+    setCameraError(null);
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw Object.assign(new Error('getUserMedia indisponível'), { name: 'NotSupportedError' });
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } }
+      });
+      if (attempt !== cameraAttemptRef.current) {
+        // Superseded by a retry or unmount while waiting: don't leak the stream.
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
+      streamRef.current?.getTracks().forEach(track => track.stop());
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        videoRef.current.play().catch(err => console.error("Video play error:", err));
+      }
+      setHasPermission(true);
+    } catch (err) {
+      if (attempt !== cameraAttemptRef.current) return;
+      console.error("Camera error:", err);
+      const name = (err as { name?: string })?.name;
+      setCameraError(
+        name === 'NotAllowedError' || name === 'SecurityError'
+          ? 'A permissão da câmera foi negada. Libere o acesso à câmera nas configurações do navegador/aparelho e toque em Tentar novamente.'
+          : name === 'NotFoundError' || name === 'OverconstrainedError'
+            ? 'Nenhuma câmera foi encontrada neste aparelho.'
+            : name === 'NotReadableError'
+              ? 'A câmera está em uso por outro aplicativo ou não respondeu. Feche o outro aplicativo e toque em Tentar novamente.'
+              : 'Não foi possível abrir a câmera neste aparelho. Verifique a permissão e toque em Tentar novamente.'
+      );
+      setHasPermission(false);
+    }
+  }, []);
+
+  useEffect(() => {
     let watchId: number | null = null;
     if ("geolocation" in navigator) {
       watchId = navigator.geolocation.watchPosition((position) => {
         setCoords({
           lat: position.coords.latitude,
-          lng: position.coords.longitude
+          lng: position.coords.longitude,
+          accuracy: typeof position.coords.accuracy === 'number' ? position.coords.accuracy : null,
+          fixAt: position.timestamp || Date.now(),
         });
-      }, (err) => console.warn("GPS indisponível ou permissão negada:", err?.message || err?.code || "erro"), { enableHighAccuracy: true });
+        setGpsError(null);
+      }, (err) => {
+        console.warn("GPS indisponível ou permissão negada:", err?.message || err?.code || "erro");
+        setGpsError(
+          err?.code === 1
+            ? 'Permissão de localização negada — a foto sairá sem coordenada.'
+            : err?.code === 3
+              ? 'GPS demorando para responder — aguardando sinal.'
+              : 'GPS indisponível no momento — aguardando sinal.'
+        );
+      }, { enableHighAccuracy: true, maximumAge: 0 });
     }
 
     const timer = setInterval(() => {
       setTimestamp(new Date().toLocaleString('pt-BR'));
+      setNowMs(Date.now());
     }, 1000);
 
     startCamera();
@@ -179,20 +418,30 @@ export default function CamStamp({ onBack }: CamStampProps) {
       if (watchId !== null) {
         navigator.geolocation.clearWatch(watchId);
       }
-      if (activeStream) {
-        activeStream.getTracks().forEach(track => track.stop());
-      } else {
-        const stream = videoRef.current?.srcObject as MediaStream;
-        stream?.getTracks().forEach(track => track.stop());
-      }
+      cameraAttemptRef.current++;
+      streamRef.current?.getTracks().forEach(track => track.stop());
+      streamRef.current = null;
+      const stream = videoRef.current?.srcObject as MediaStream | null;
+      stream?.getTracks().forEach(track => track.stop());
     };
-  }, []);
+  }, [startCamera]);
+
+  const gpsAgeSeconds = coords ? Math.max(0, (nowMs - coords.fixAt) / 1000) : null;
+  const gpsQuality = assessGpsFix(
+    coords ? { accuracyMeters: coords.accuracy, ageSeconds: gpsAgeSeconds ?? 0 } : null,
+  );
 
   const handleCapture = useCallback(async () => {
     if (!canvasRef.current) return;
+    const video = videoRef.current;
+    // Never capture without a real, live camera frame.
+    if (hasPermission !== true || !video || !video.videoWidth || !video.videoHeight) {
+      setToastMsg('Câmera indisponível — captura bloqueada.');
+      setTimeout(() => setToastMsg(null), 2500);
+      return;
+    }
     setIsCapturing(true);
 
-    const video = videoRef.current;
     const canvas = canvasRef.current;
     const ctx = canvas.getContext('2d');
     if (!ctx) {
@@ -200,88 +449,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
       return;
     }
 
-    if (isSimulated) {
-      // Use HD standard photo capture dimensions
-      canvas.width = 1280;
-      canvas.height = 720;
-
-      ctx.save();
-      if (zoom > 1) {
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        ctx.scale(zoom, zoom);
-        ctx.translate(-canvas.width / 2, -canvas.height / 2);
-      }
-
-      // High quality local abstract forest profile canvas painting offline fallback
-      // Sky
-      ctx.fillStyle = '#0f140e';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-      // Stars
-      ctx.fillStyle = 'rgba(171, 195, 166, 0.4)';
-      ctx.beginPath();
-      ctx.arc(200, 180, 2, 0, Math.PI * 2);
-      ctx.arc(500, 100, 1.5, 0, Math.PI * 2);
-      ctx.arc(950, 150, 2.5, 0, Math.PI * 2);
-      ctx.arc(1100, 220, 1.5, 0, Math.PI * 2);
-      ctx.fill();
-      
-      // Distant Mountains
-      ctx.fillStyle = '#1b231a';
-      ctx.beginPath();
-      ctx.moveTo(-100, canvas.height);
-      ctx.lineTo(300, 280);
-      ctx.lineTo(700, 550);
-      ctx.lineTo(1100, 340);
-      ctx.lineTo(1400, canvas.height);
-      ctx.closePath();
-      ctx.fill();
-
-      // Midground Hills
-      ctx.fillStyle = '#242f22';
-      ctx.beginPath();
-      ctx.moveTo(-50, canvas.height);
-      ctx.lineTo(200, 420);
-      ctx.lineTo(550, 620);
-      ctx.lineTo(850, 460);
-      ctx.lineTo(1350, canvas.height);
-      ctx.closePath();
-      ctx.fill();
-
-      // Simple Trees Silhouettes
-      ctx.fillStyle = '#1b231a';
-      // Tree 1
-      ctx.beginPath(); ctx.moveTo(150, 495); ctx.lineTo(160, 460); ctx.lineTo(170, 495); ctx.closePath(); ctx.fill();
-      // Tree 2
-      ctx.beginPath(); ctx.moveTo(180, 500); ctx.lineTo(195, 450); ctx.lineTo(210, 500); ctx.closePath(); ctx.fill();
-
-      // Foreground Hills
-      ctx.fillStyle = '#2c362a';
-      ctx.beginPath();
-      ctx.moveTo(-50, canvas.height);
-      ctx.lineTo(400, 580);
-      ctx.lineTo(900, 600);
-      ctx.lineTo(1350, canvas.height);
-      ctx.closePath();
-      ctx.fill();
-
-      // Winding River
-      ctx.fillStyle = 'rgba(171, 195, 166, 0.7)';
-      ctx.beginPath();
-      ctx.moveTo(600, 580);
-      ctx.bezierCurveTo(580, 610, 520, 630, 400, 720);
-      ctx.lineTo(410, 720);
-      ctx.bezierCurveTo(525, 632, 575, 610, 608, 580);
-      ctx.closePath();
-      ctx.fill();
-
-      // HUD Text Indicator
-      ctx.fillStyle = '#abc3a6';
-      ctx.font = 'bold 16px monospace';
-      ctx.fillText('GPS SIMULATOR v2.5 ONSITE', 40, 50);
-      ctx.fillText('● MODO SEGURO OFFLINE', 40, 80);
-      ctx.restore();
-    } else if (video) {
+    if (video) {
       const vWidth = video.videoWidth || 1280;
       const vHeight = video.videoHeight || 720;
       canvas.width = vWidth;
@@ -304,10 +472,24 @@ export default function CamStamp({ onBack }: CamStampProps) {
       ? (coords ? `${decimalToDMS(coords.lat, 'lat')} ${decimalToDMS(coords.lng, 'lng')}` : 'Buscando satélites...')
       : (coords ? decimalToUTM(coords.lat, coords.lng) : 'Buscando satélites...');
     
+    // Marca na foto quando o GPS está ausente, velho ou impreciso, para o
+    // registro não parecer mais confiável do que é.
+    const captureAgeSeconds = coords ? Math.max(0, (Date.now() - coords.fixAt) / 1000) : null;
+    const captureQuality = assessGpsFix(
+      coords ? { accuracyMeters: coords.accuracy, ageSeconds: captureAgeSeconds ?? 0 } : null,
+    );
+    const gpsWarningLine =
+      captureQuality.level === 'missing'
+        ? '⚠ SEM GPS'
+        : captureQuality.level === 'warn'
+          ? `⚠ GPS ${coords?.accuracy != null ? `±${Math.round(coords.accuracy)} m` : 'precisão desconhecida'} • há ${Math.round(captureAgeSeconds ?? 0)}s`
+          : '';
+
     // Order requested: Data/Hora, Coordenada, Texto personalizado (caso haja)
     const infoText = [
-      settings.showDateTime ? timestamp : '',
+      settings.showDateTime ? new Date().toLocaleString('pt-BR') : '',
       coordStr,
+      gpsWarningLine,
       settings.customText,
     ].filter(Boolean);
 
@@ -359,43 +541,91 @@ export default function CamStamp({ onBack }: CamStampProps) {
     // Save/Download
     const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
     
-    // Add to gallery
-    const newPhoto = {
-      id: Date.now().toString(),
+    // Add to gallery (IndexedDB, no item limit) and confirm the write.
+    const now = Date.now();
+    const newPhoto: GalleryPhoto = {
+      id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
       url: dataUrl,
-      timestamp: new Date().toLocaleString('pt-BR')
+      timestamp: new Date(now).toLocaleString('pt-BR'),
+      savedAt: now
     };
     setGallery(prev => [newPhoto, ...prev]);
-
-    // Use Blob Object URL for extremely robust mobile device savings and downloads
+    let gallerySaved = true;
     try {
-      const response = await fetch(dataUrl);
-      const blob = await response.blob();
-      const objectUrl = URL.createObjectURL(blob);
-      
-      const link = document.createElement('a');
-      link.download = `PHOTO_CAMSTAMP_${Date.now()}.jpeg`;
-      link.href = objectUrl;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-    } catch (err) {
-      console.error("Auto download fallback:", err);
-      // Fallback to legacy link click just in case
-      const link = document.createElement('a');
-      link.download = `PHOTO_CAMSTAMP_${Date.now()}.jpeg`;
-      link.href = dataUrl;
-      link.click();
+      await enqueueGalleryWrite(() => idbGalleryPutMany([newPhoto]));
+    } catch (e) {
+      console.error('Erro ao salvar foto na galeria (IndexedDB):', e);
+      gallerySaved = false;
     }
 
-    setToastMsg("Foto salva!");
+    // Galeria pública do aparelho (só no APK Android, via MediaStore).
+    // Capturar nunca compartilha nem baixa: compartilhar/baixar são só os
+    // botões explícitos da galeria. Na web/PWA fica só a galeria interna.
+    let publicStatus: PublicGalleryStatus = isNativeApp() ? 'failed' : 'not-applicable';
+    if (isNativeApp()) {
+      try {
+        const blob = await (await fetch(dataUrl)).blob();
+        await savePhotoToGallery(blob, photoFilename(now));
+        publicStatus = 'saved';
+      } catch (e) {
+        console.error('Erro ao salvar foto na galeria do aparelho:', e);
+        publicStatus = 'failed';
+      }
+    }
+
+    const outcome = captureSaveOutcome({ internalSaved: gallerySaved, publicStatus });
+    // Falha em qualquer cópia avisa na tela (sem bloquear as próximas fotos);
+    // sucesso limpa aviso anterior.
+    setGalleryError(outcome.warning);
+    showToast(outcome.toast, outcome.warning ? 3500 : 2200);
     setTimeout(() => {
       setIsCapturing(false);
-    }, 500);
-    setTimeout(() => setToastMsg(null), 2000);
-  }, [coords, settings, timestamp]);
+    }, 300);
+  }, [coords, settings, zoom, hasPermission, showToast]);
+
+  // Capturar com GPS ausente/velho/impreciso exige confirmação explícita.
+  const requestCapture = () => {
+    if (hasPermission !== true) {
+      handleCapture();
+      return;
+    }
+    if (gpsQuality.level !== 'ok') {
+      setPendingGpsWarning(gpsQuality.reasons);
+      return;
+    }
+    handleCapture();
+  };
+
+  // Delete persists in IndexedDB (and in any not-yet-migrated legacy copy, so a
+  // deleted photo cannot resurrect on the next load). On failure the photo stays
+  // in the gallery and the user is warned.
+  const handleDeletePhoto = async (photoId: string) => {
+    deletedPhotoIdsRef.current.add(photoId);
+    try {
+      await enqueueGalleryWrite(() => idbGalleryDelete(photoId));
+      try {
+        const legacyRaw = localStorage.getItem(LEGACY_GALLERY_KEY);
+        if (legacyRaw) {
+          const parsed = JSON.parse(legacyRaw);
+          if (Array.isArray(parsed) && parsed.some(item => item?.id === photoId)) {
+            const remaining = parsed.filter(item => item?.id !== photoId);
+            if (remaining.length === 0) {
+              localStorage.removeItem(LEGACY_GALLERY_KEY);
+            } else {
+              localStorage.setItem(LEGACY_GALLERY_KEY, JSON.stringify(remaining));
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('Erro ao excluir foto da galeria antiga (localStorage):', e);
+      }
+      setGallery(prev => prev.filter(photo => photo.id !== photoId));
+    } catch (e) {
+      console.error('Erro ao excluir foto da galeria (IndexedDB):', e);
+      deletedPhotoIdsRef.current.delete(photoId);
+      setGalleryError('Não foi possível excluir a foto da galeria salva neste aparelho. Ela continua na galeria.');
+    }
+  };
 
   const copyImageToClipboard = async (url: string) => {
     try {
@@ -442,13 +672,13 @@ export default function CamStamp({ onBack }: CamStampProps) {
       try {
         const response = await fetch(photoUrl);
         const blob = await response.blob();
-        const file = new File([blob], `PHOTO_${Date.now()}.jpeg`, { type: 'image/jpeg' });
+        const file = new File([blob], `FOTO_${Date.now()}.jpeg`, { type: 'image/jpeg' });
 
         if (navigator.canShare && navigator.canShare({ files: [file] })) {
           await navigator.share({
             files: [file],
             title: 'Foto Georreferenciada',
-            text: 'Compartilhado via Aplicações Ambientais'
+            text: 'Compartilhado via Aplicações BPA'
           });
           return;
         }
@@ -484,6 +714,11 @@ export default function CamStamp({ onBack }: CamStampProps) {
         <div className="flex flex-col gap-0.5">
           {settings.showDateTime && <div className={sizeClasses[settings.fontSize]}>{timestamp}</div>}
           <div className={sizeClasses[settings.fontSize]}>{coordStr}</div>
+          <div className={`${sizeClasses[settings.fontSize]} ${gpsQuality.level === 'ok' ? 'text-emerald-300' : 'text-amber-300'} font-bold`}>
+            {coords
+              ? `GPS ${coords.accuracy != null ? `±${Math.round(coords.accuracy)} m` : 'precisão desconhecida'} • há ${Math.round(gpsAgeSeconds ?? 0)}s${gpsQuality.level !== 'ok' ? ' ⚠' : ''}`
+              : `GPS sem sinal${gpsError ? ` — ${gpsError}` : ' — buscando satélites...'}`}
+          </div>
           {settings.customText && (
             <div className={`font-bold flex items-center gap-1 ${sizeClasses[settings.fontSize]} text-military-300 ${settings.position.includes('Right') ? 'justify-end text-right' : ''}`}>
               {settings.customText}
@@ -498,93 +733,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
     <div className="fixed inset-0 h-screen w-screen bg-black overflow-hidden">
       {/* Full Screen Camera */}
       <div ref={containerRef} className="absolute inset-0 touch-none">
-        {hasPermission === false ? (
-          <div className="flex flex-col items-center justify-center h-full p-8 text-center bg-military-900">
-            <ShieldAlert className="w-12 h-12 text-red-500 mb-4" />
-            <h3 className="text-xl font-bold mb-2">Permissão Negada</h3>
-            <p className="text-sm text-military-400">
-              O acesso à câmera e localização são necessários.
-            </p>
-            <button 
-              onClick={onBack}
-              className="mt-6 px-6 py-2 bg-military-800 rounded-full text-military-100 flex items-center gap-2"
-            >
-              <ChevronLeft size={18} /> Voltar
-            </button>
-          </div>
-        ) : (
           <>
-            {isSimulated ? (
-              <div 
-                className="w-full h-full relative select-none bg-black transition-transform duration-100 ease-out origin-center"
-                style={{ transform: `scale(${zoom})` }}
-              >
-                {/* SVG Beautiful Offline-friendly Forest Landscape */}
-                <svg className="w-full h-full object-cover" viewBox="0 0 1280 720" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
-                  {/* Sky / Ambient background */}
-                  <rect width="1280" height="720" fill="#0f140e" />
-                  
-                  {/* Stars / nodes */}
-                  <circle cx="200" cy="180" r="1.5" fill="#abc3a6" opacity="0.3" />
-                  <circle cx="500" cy="100" r="1" fill="#abc3a6" opacity="0.2" />
-                  <circle cx="950" cy="150" r="2" fill="#abc3a6" opacity="0.4" />
-                  <circle cx="1100" cy="220" r="1" fill="#abc3a6" opacity="0.2" />
-
-                  {/* Distant Mountains */}
-                  <path d="M-100 720 L300 280 L700 550 L1100 340 L1400 720 Z" fill="#1b231a" />
-                  
-                  {/* Midground Hills */}
-                  <path d="M-50 720 L200 420 L550 620 L850 460 L1350 720 Z" fill="#242f22" />
-
-                  {/* Dense trees silhouettes on hills */}
-                  <path d="M150 495 L160 460 L170 495 Z" fill="#1b231a" />
-                  <path d="M180 500 L195 450 L210 500 Z" fill="#1b231a" />
-                  <path d="M130 510 L145 470 L160 510 Z" fill="#1b231a" />
-                  <path d="M820 480 L830 445 L840 480 Z" fill="#242f22" />
-                  <path d="M850 475 L865 435 L880 475 Z" fill="#242f22" />
-
-                  {/* Foreground Hills */}
-                  <path d="M-50 720 L400 580 L900 600 L1350 720 Z" fill="#2c362a" />
-
-                  {/* Winding River */}
-                  <path d="M600 580 Q580 610 520 630 T400 720 L550 720 Q660 640 680 600 Z" fill="#414e3e" opacity="0.5" />
-                  <path d="M595 580 Q575 610 515 630 T390 720 L410 720 Q525 632 585 582 Z" fill="#abc3a6" opacity="0.7" />
-
-                  {/* Large Foreground Pine Trees (Left) */}
-                  <g transform="translate(100, 480)">
-                    <rect x="22" y="100" width="6" height="40" fill="#192018" />
-                    <polygon points="25,50 5,85 45,85" fill="#364233" />
-                    <polygon points="25,25 10,65 40,65" fill="#414e3e" />
-                    <polygon points="25,5 15,40 35,40" fill="#61725b" />
-                  </g>
-                  <g transform="translate(40, 520)">
-                    <rect x="22" y="100" width="6" height="40" fill="#192018" />
-                    <polygon points="25,40 2,80 48,80" fill="#242f22" />
-                    <polygon points="25,15 8,55 42,55" fill="#364233" />
-                  </g>
-
-                  {/* Large Foreground Pine Trees (Right) */}
-                  <g transform="translate(1100, 450)">
-                    <rect x="22" y="120" width="8" height="60" fill="#192018" />
-                    <polygon points="26,60 2,105 50,105" fill="#364233" />
-                    <polygon points="26,30 8,80 44,80" fill="#414e3e" />
-                    <polygon points="26,5 15,50 37,50" fill="#61725b" />
-                  </g>
-
-                  {/* HUD Info */}
-                  <rect x="40" y="40" width="220" height="4" fill="#abc3a6" opacity="0.3" />
-                  <text x="50" y="30" fill="#abc3a6" fontSize="10" fontFamily="monospace" letterSpacing="2">GPS SIMULATOR v2.5</text>
-                  <text x="50" y="60" fill="#abc3a6" fontSize="10" fontFamily="monospace" opacity="0.7">● MODO SEGURO OFFLINE</text>
-                </svg>
-
-                {/* 1X camera reticle overlay */}
-                <div className="absolute inset-0 flex items-center justify-center pointer-events-none opacity-20">
-                  <div className="w-16 h-16 border border-white rounded-full flex items-center justify-center">
-                    <div className="w-2 h-2 bg-white rounded-full" />
-                  </div>
-                </div>
-              </div>
-            ) : (
               <video 
                 ref={videoRef} 
                 autoPlay 
@@ -593,17 +742,17 @@ export default function CamStamp({ onBack }: CamStampProps) {
                 className="w-full h-full object-cover transition-transform duration-100 ease-out origin-center"
                 style={{ transform: `scale(${zoom})` }}
               />
-            )}
 
-            {renderOverlay()}
+            {hasPermission === true && renderOverlay()}
             <canvas ref={canvasRef} className="hidden" />
 
             {/* Floating Zoom Controls (Plus/Minus buttons) - Vertical on the Right Side, Smaller */}
+            {hasPermission === true && (
             <div className="absolute right-4 top-1/2 -translate-y-1/2 z-[110] flex flex-col items-center gap-2.5 bg-black/65 px-2 py-3.5 rounded-full backdrop-blur-md border border-white/10 shadow-2xl pointer-events-auto">
               <button 
                 onClick={() => setZoom(z => Math.min(z + 0.2, 4))} 
                 className="w-8 h-8 bg-white/10 hover:bg-white/20 active:scale-90 text-white rounded-full flex items-center justify-center font-black transition-all cursor-pointer border border-white/5"
-                title="Aumentar Zoom (+)"
+                title="Aumentar zoom (+)"
               >
                 <Plus size={14} />
               </button>
@@ -613,16 +762,100 @@ export default function CamStamp({ onBack }: CamStampProps) {
               <button 
                 onClick={() => setZoom(z => Math.max(z - 0.2, 1))} 
                 className="w-8 h-8 bg-white/10 hover:bg-white/20 active:scale-90 text-white rounded-full flex items-center justify-center font-black transition-all cursor-pointer border border-white/5"
-                title="Diminuir Zoom (-)"
+                title="Diminuir zoom (-)"
               >
                 <Minus size={14} />
               </button>
             </div>
+            )}
           </>
+
+        {hasPermission === null && (
+          <div className="absolute inset-0 z-[50] flex flex-col items-center justify-center p-8 text-center bg-black/80">
+            <RefreshCcw className="w-10 h-10 text-military-300 mb-4 animate-spin" />
+            <p className="text-sm font-bold text-white">Abrindo a câmera...</p>
+          </div>
+        )}
+
+        {hasPermission === false && (
+          <div className="absolute inset-0 z-[50] flex flex-col items-center justify-center p-8 text-center bg-military-900">
+            <ShieldAlert className="w-12 h-12 text-red-500 mb-4" />
+            <h3 className="text-xl font-bold mb-2 text-white">Câmera indisponível</h3>
+            <p className="text-sm text-military-400 max-w-sm">
+              {cameraError ?? 'Não foi possível abrir a câmera neste aparelho.'}
+            </p>
+            <p className="text-xs text-military-500 mt-3 max-w-sm">
+              Sem câmera, a captura fica bloqueada — nenhuma foto simulada é gerada. As fotos já salvas continuam na galeria.
+            </p>
+            <div className="mt-6 flex items-center gap-3">
+              <button
+                onClick={startCamera}
+                className="px-6 py-2.5 bg-military-300 text-military-950 font-black rounded-full flex items-center gap-2 active:scale-95 transition-transform"
+              >
+                <RefreshCcw size={18} /> Tentar novamente
+              </button>
+              <button
+                onClick={onBack}
+                className="px-6 py-2.5 bg-military-800 rounded-full text-military-100 flex items-center gap-2 active:scale-95 transition-transform"
+              >
+                <ChevronLeft size={18} /> Voltar
+              </button>
+            </div>
+          </div>
         )}
 
         {isCapturing && (
           <div className="absolute inset-0 bg-white/20 animate-pulse pointer-events-none" />
+        )}
+
+        {galleryError && (
+          <div role="alert" className="absolute top-20 left-4 right-4 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 sm:max-w-md z-[450] bg-red-950/95 backdrop-blur-md text-white border border-red-500 px-4 py-3 rounded-2xl shadow-2xl flex items-start gap-3">
+            <ShieldAlert size={18} className="text-red-400 shrink-0 mt-0.5" />
+            <p className="text-xs font-bold leading-snug flex-1">{galleryError}</p>
+            <button
+              onClick={() => setGalleryError(null)}
+              className="p-1 bg-white/10 hover:bg-white/20 rounded-full shrink-0"
+              title="Fechar aviso"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
+        {pendingGpsWarning && (
+          <div className="absolute inset-0 z-[460] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+            <div role="alertdialog" aria-label="Confirmar captura com GPS ruim" className="w-full max-w-sm rounded-2xl bg-military-850 border border-amber-500/60 p-5 shadow-2xl text-military-100">
+              <div className="flex items-start gap-3">
+                <ShieldAlert size={22} className="text-amber-500 shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="text-sm font-black uppercase tracking-wider">GPS sem qualidade para registro</h3>
+                  <ul className="text-xs text-military-300 leading-snug mt-2 space-y-1 list-disc list-inside">
+                    {pendingGpsWarning.map((reason) => (
+                      <li key={reason}>{reason}</li>
+                    ))}
+                  </ul>
+                  <p className="text-xs text-military-300 leading-snug mt-2">
+                    Se capturar agora, a foto sai marcada com o aviso de GPS. Aguardar alguns segundos em área aberta
+                    costuma melhorar o sinal.
+                  </p>
+                </div>
+              </div>
+              <div className="flex gap-2 mt-4">
+                <button
+                  onClick={() => setPendingGpsWarning(null)}
+                  className="flex-1 py-3 rounded-xl bg-military-300 hover:bg-military-200 text-military-950 font-black text-xs uppercase tracking-wider cursor-pointer"
+                >
+                  Aguardar GPS
+                </button>
+                <button
+                  onClick={() => { setPendingGpsWarning(null); handleCapture(); }}
+                  className="flex-1 py-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-black text-xs uppercase tracking-wider cursor-pointer"
+                >
+                  Capturar mesmo assim
+                </button>
+              </div>
+            </div>
+          </div>
         )}
 
         {toastMsg && (
@@ -631,6 +864,13 @@ export default function CamStamp({ onBack }: CamStampProps) {
             <span>{toastMsg}</span>
           </div>
         )}
+      </div>
+
+      {/* Título em pílula clara (Estilo 5) */}
+      <div className="absolute top-6 left-1/2 -translate-x-1/2 pointer-events-none z-[60]">
+        <span className="px-4 py-1.5 rounded-full bg-white/85 backdrop-blur-md border border-white/60 shadow-lg text-[11px] font-black uppercase tracking-widest text-[#123c4d]">
+          Foto Georreferenciada
+        </span>
       </div>
 
       {/* Floating Controls - Back Button */}
@@ -660,13 +900,14 @@ export default function CamStamp({ onBack }: CamStampProps) {
         </button>
 
         {/* Capture Button as a floating circular action button */}
-        <button 
-          onClick={handleCapture}
-          disabled={isCapturing}
+        <button
+          onClick={requestCapture}
+          disabled={isCapturing || hasPermission !== true}
+          title={hasPermission !== true ? 'Câmera indisponível — captura bloqueada' : 'Capturar foto'}
           className="w-16 h-16 bg-white/90 hover:bg-white rounded-full p-1 shadow-xl disabled:opacity-50 active:scale-90 transition-transform relative pointer-events-auto"
         >
           <div className="w-full h-full rounded-full border border-black/10 flex items-center justify-center">
-            <div className={`w-10 h-10 rounded-full ${isCapturing ? 'bg-red-500 animate-pulse' : 'bg-military-800'} transition-colors`} />
+            <div className={`w-10 h-10 rounded-full ${isCapturing ? 'bg-red-500 animate-pulse' : 'bg-emerald-500'} transition-colors`} />
           </div>
         </button>
 
@@ -681,7 +922,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
 
       {/* Gallery Modal */}
       {showGallery && (
-        <div className="fixed inset-0 z-[200] bg-[#0c100b] p-0 flex flex-col">
+        <div className="fixed inset-0 z-[200] bg-military-900 p-0 flex flex-col">
           <header className="p-6 bg-military-900 border-b border-military-800 flex items-center justify-between">
             <h2 className="text-xl font-bold uppercase tracking-tight flex items-center gap-2">
               <FolderOpen className="text-military-400" /> Galeria de Fotos
@@ -708,14 +949,14 @@ export default function CamStamp({ onBack }: CamStampProps) {
                     {/* Share icon on item top-left */}
                     <button 
                       onClick={(e) => handleSharePhoto(item.url, e)}
-                      className="absolute top-2 left-2 p-2 bg-blue-600/80 hover:bg-blue-600 rounded-lg text-white shadow active:scale-95 transition-all"
+                      className="absolute top-2 left-2 p-2 bg-[#14707f]/80 hover:bg-[#14707f] rounded-lg text-white shadow active:scale-95 transition-all"
                       title="Compartilhar imagem"
                     >
                       <Share2 size={16} />
                     </button>
                     {/* Trash icon on item top-right */}
                     <button 
-                      onClick={(e) => { e.stopPropagation(); setGallery(prev => prev.filter(p => p.id !== item.id)); }}
+                      onClick={(e) => { e.stopPropagation(); handleDeletePhoto(item.id); }}
                       className="absolute top-2 right-2 p-2 bg-red-500/80 hover:bg-red-600 rounded-lg text-white shadow active:scale-95 transition-transform"
                       title="Excluir imagem"
                     >
@@ -735,11 +976,11 @@ export default function CamStamp({ onBack }: CamStampProps) {
               >
                 <X size={24} />
               </button>
-              <img src={selectedImage} className="max-w-full max-h-[80vh] rounded-xl shadow-2xl" alt="Preview Full" />
+              <img src={selectedImage} className="max-w-full max-h-[80vh] rounded-xl shadow-2xl" alt="Foto ampliada" />
               <div className="mt-8 flex gap-4">
                 <button 
                   onClick={() => handleSharePhoto(selectedImage)}
-                  className="px-6 py-3 bg-blue-600 hover:bg-blue-500 text-white font-extrabold uppercase tracking-wide rounded-xl flex items-center gap-2 shadow-md active:scale-95 transition-all"
+                  className="px-6 py-3 bg-[#14707f] hover:bg-[#14707f] text-white font-extrabold uppercase tracking-wide rounded-xl flex items-center gap-2 shadow-md active:scale-95 transition-all"
                 >
                   <Share2 size={20} /> Compartilhar
                 </button>
@@ -751,7 +992,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
                       const objectUrl = URL.createObjectURL(blob);
                       
                       const link = document.createElement('a');
-                      link.download = `PHOTO_${Date.now()}.jpeg`;
+                      link.download = `FOTO_${Date.now()}.jpeg`;
                       link.href = objectUrl;
                       document.body.appendChild(link);
                       link.click();
@@ -761,7 +1002,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
                     } catch (e) {
                       console.error("Gallery download fallback:", e);
                       const link = document.createElement('a');
-                      link.download = `PHOTO_${Date.now()}.jpeg`;
+                      link.download = `FOTO_${Date.now()}.jpeg`;
                       link.href = selectedImage;
                       link.click();
                     }
@@ -777,20 +1018,25 @@ export default function CamStamp({ onBack }: CamStampProps) {
       )}
 
       {showSettings && (
-        <div className="fixed inset-0 z-[100] bg-[#0c100b]/95 backdrop-blur-md p-6 overflow-y-auto">
+        <div className="fixed inset-0 z-[100] bg-military-900/95 backdrop-blur-md p-6 overflow-y-auto text-military-100">
           <div className="flex items-center justify-between mb-8">
             <div className="flex items-center gap-2">
               <SettingsIcon className="w-5 h-5 text-military-300" />
-              <h2 className="text-xl font-bold uppercase tracking-tight">AJUSTES CAMERA</h2>
+              <h2 className="text-xl font-bold uppercase tracking-tight">AJUSTES DA CÂMERA</h2>
             </div>
-            <button onClick={() => setShowSettings(false)} className="p-2 hover:bg-military-800 rounded-lg">
-              <X className="w-6 h-6" />
+            <button
+              onClick={() => setShowSettings(false)}
+              aria-label="Fechar ajustes da câmera"
+              title="Fechar ajustes"
+              className="w-11 h-11 shrink-0 bg-military-300 hover:bg-military-350 text-white rounded-full shadow-lg flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
+            >
+              <X className="w-6 h-6" strokeWidth={2.5} />
             </button>
           </div>
 
           <div className="space-y-8">
             <div className="space-y-3">
-              <label className="text-[10px] font-bold text-military-500 uppercase tracking-widest flex items-center gap-2">
+              <label className="text-[10px] font-bold text-military-400 uppercase tracking-widest flex items-center gap-2">
                 <MapPin size={10} /> Formato Coordenada
               </label>
               <div className="grid grid-cols-2 gap-2">
@@ -809,26 +1055,26 @@ export default function CamStamp({ onBack }: CamStampProps) {
             </div>
 
             <div className="space-y-3">
-              <label className="text-[10px] font-bold text-military-500 uppercase tracking-widest flex items-center gap-2">
+              <label className="text-[10px] font-bold text-military-400 uppercase tracking-widest flex items-center gap-2">
                 <Type size={10} /> Tamanho da Fonte
               </label>
               <div className="grid grid-cols-3 gap-2">
-                {(['Small', 'Medium', 'Large'] as FontSize[]).map(s => (
+                {FONT_SIZE_OPTIONS.map(({ value, label }) => (
                   <button
-                    key={s}
-                    onClick={() => setSettings({ ...settings, fontSize: s })}
+                    key={value}
+                    onClick={() => setSettings({ ...settings, fontSize: value })}
                     className={`py-3 rounded-xl border-2 font-bold text-xs transition-all ${
-                      settings.fontSize === s ? 'bg-military-300 text-military-950 border-military-300' : 'bg-military-800 border-military-700 text-military-400'
+                      settings.fontSize === value ? 'bg-military-300 text-military-950 border-military-300' : 'bg-military-800 border-military-700 text-military-400'
                     }`}
                   >
-                    {s}
+                    {label}
                   </button>
                 ))}
               </div>
             </div>
 
             <div className="space-y-3">
-              <label className="text-[10px] font-bold text-military-500 uppercase tracking-widest flex items-center gap-2">
+              <label className="text-[10px] font-bold text-military-400 uppercase tracking-widest flex items-center gap-2">
                  Legenda Personalizada
               </label>
               <input 
@@ -840,7 +1086,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
             </div>
 
             <div className="space-y-3">
-              <label className="text-[10px] font-bold text-military-500 uppercase tracking-widest">
+              <label className="text-[10px] font-bold text-military-400 uppercase tracking-widest">
                 Posição das Informações
               </label>
               <div className="grid grid-cols-2 gap-2">
@@ -876,7 +1122,12 @@ export default function CamStamp({ onBack }: CamStampProps) {
 
             <button 
               onClick={() => {
-                localStorage.setItem('bpa_camera_settings', JSON.stringify(settings));
+                try {
+                  localStorage.setItem('bpa_camera_settings', JSON.stringify(settings));
+                } catch (e) {
+                  console.warn("localStorage setItem failed:", e);
+                  setGalleryError('Não foi possível salvar os ajustes da câmera neste aparelho (armazenamento cheio ou indisponível).');
+                }
                 setShowSettings(false);
               }}
               className="w-full py-4 bg-military-300 text-military-950 font-black rounded-2xl shadow-xl flex items-center justify-center gap-2"
@@ -894,43 +1145,43 @@ export default function CamStamp({ onBack }: CamStampProps) {
           onClick={() => setSharingPhotoUrl(null)}
         >
           <div 
-            className="bg-[#121318] border-t border-zinc-800 rounded-t-[2.5rem] w-full max-w-md p-6 pb-8 text-white shadow-2xl transition-transform duration-300 transform translate-y-0"
+            className="bg-military-800 border-t border-military-750 rounded-t-[2.5rem] w-full max-w-md p-6 pb-8 text-military-100 shadow-2xl transition-transform duration-300 transform translate-y-0"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Pull tab handle */}
-            <div className="w-12 h-1 bg-zinc-600 rounded-full mx-auto mb-5" />
+            <div className="w-12 h-1 bg-military-700 rounded-full mx-auto mb-5" />
             
             {/* Header */}
             <div className="flex justify-between items-center mb-5">
-              <h3 className="text-base font-black tracking-tight text-zinc-100 uppercase">Compartilhar imagem</h3>
+              <h3 className="text-base font-black tracking-tight text-military-100 uppercase">Compartilhar imagem</h3>
               <button 
                 onClick={() => setSharingPhotoUrl(null)}
-                className="p-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-400 hover:text-white rounded-full transition-all"
+                className="p-1.5 bg-military-900 hover:bg-military-850 text-military-400 rounded-full transition-all"
               >
                 <X size={16} />
               </button>
             </div>
 
             {/* Info card of photo */}
-            <div className="bg-zinc-800/40 border border-zinc-800/50 rounded-2xl p-3 flex items-center gap-3.5 mb-6">
+            <div className="bg-military-900 border border-military-750 rounded-2xl p-3 flex items-center gap-3.5 mb-6">
               <div className="relative w-12 h-12 bg-black rounded-xl overflow-hidden border border-zinc-700 flex-shrink-0">
                 <img src={sharingPhotoUrl} className="w-full h-full object-cover" alt="Compartilhamento" />
               </div>
               <div className="min-w-0 flex-1">
-                <p className="text-xs font-bold text-zinc-200 truncate">Foto Georreferenciada</p>
-                <p className="text-[10px] font-mono text-zinc-400 mt-0.5">PHOTO_GEORREF.jpeg</p>
+                <p className="text-xs font-bold text-military-100 truncate">Foto Georreferenciada</p>
+                <p className="text-[10px] font-mono text-military-400 mt-0.5">FOTO_GEORREFERENCIADA.jpeg</p>
               </div>
             </div>
 
             {/* Subtitle */}
-            <p className="text-[10px] font-bold text-zinc-400 uppercase tracking-widest mb-4">Enviar Diretamente para</p>
+            <p className="text-[10px] font-bold text-military-400 uppercase tracking-widest mb-4">Enviar Diretamente para</p>
 
             {/* Grid of Apps (Simulated Native Experience) */}
             <div className="grid grid-cols-4 gap-y-5 gap-x-2 mb-6 pb-6 border-b border-zinc-800/60">
               {[
                 { name: 'WhatsApp', color: '#25D366', icon: '💬', url: 'whatsapp://send' },
                 { name: 'Telegram', color: '#0088cc', icon: '✈️', url: 'tg://msg' },
-                { name: 'Quick Share', color: '#0066ff', icon: '⚡' },
+                { name: 'Compart. rápido', color: '#0066ff', icon: '⚡' },
                 { name: 'Gmail', color: '#EA4335', icon: '✉️', url: 'mailto:' },
                 { name: 'Instagram', color: '#E1306C', icon: '📸' },
                 { name: 'Bluetooth', color: '#0082FC', icon: '📡' },
@@ -955,7 +1206,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
                   >
                     <span className="filter drop-shadow-sm">{app.icon}</span>
                   </div>
-                  <span className="text-[10px] text-zinc-400 font-bold text-center truncate w-full">{app.name}</span>
+                  <span className="text-[10px] text-military-400 font-bold text-center truncate w-full">{app.name}</span>
                 </button>
               ))}
             </div>
@@ -967,12 +1218,12 @@ export default function CamStamp({ onBack }: CamStampProps) {
                 onClick={() => {
                   copyImageToClipboard(sharingPhotoUrl);
                 }}
-                className="w-full flex items-center gap-3 px-4 py-3 bg-zinc-800/60 hover:bg-zinc-800 text-zinc-100 rounded-2xl border border-zinc-700/40 text-sm font-bold active:scale-[0.98] transition-all"
+                className="w-full flex items-center gap-3 px-4 py-3 bg-military-900 hover:bg-military-850 text-military-100 rounded-2xl border border-military-750 text-sm font-bold active:scale-[0.98] transition-all"
               >
-                <Copy size={16} className="text-blue-400" />
+                <Copy size={16} className="text-sky-700" />
                 <div className="text-left min-w-0 flex-1">
                   <p className="text-xs font-black">Copiar Imagem</p>
-                  <p className="text-[10px] text-zinc-400 font-normal">Copia para colar no WhatsApp ou Telegram</p>
+                  <p className="text-[10px] text-military-400 font-normal">Copia para colar no WhatsApp ou Telegram</p>
                 </div>
               </button>
 
@@ -990,12 +1241,12 @@ export default function CamStamp({ onBack }: CamStampProps) {
                     setToastMsg("Bloqueador de popups ativo. Permita popups para abrir a imagem.");
                   }
                 }}
-                className="w-full flex items-center gap-3 px-4 py-3 bg-zinc-800/60 hover:bg-zinc-800 text-zinc-100 rounded-2xl border border-zinc-700/40 text-sm font-bold active:scale-[0.98] transition-all"
+                className="w-full flex items-center gap-3 px-4 py-3 bg-military-900 hover:bg-military-850 text-military-100 rounded-2xl border border-military-750 text-sm font-bold active:scale-[0.98] transition-all"
               >
                 <ExternalLink size={16} className="text-teal-400" />
                 <div className="text-left min-w-0 flex-1">
                   <p className="text-xs font-black">Abrir em Nova Guia</p>
-                  <p className="text-[10px] text-zinc-400 font-normal">Ativa o menu de compartilhamento nativo do sistema</p>
+                  <p className="text-[10px] text-military-400 font-normal">Ativa o menu de compartilhamento nativo do sistema</p>
                 </div>
               </button>
 
@@ -1008,7 +1259,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
                     const objectUrl = URL.createObjectURL(blob);
                     
                     const link = document.createElement('a');
-                    link.download = `PHOTO_${Date.now()}.jpeg`;
+                    link.download = `FOTO_${Date.now()}.jpeg`;
                     link.href = objectUrl;
                     document.body.appendChild(link);
                     link.click();
@@ -1019,18 +1270,18 @@ export default function CamStamp({ onBack }: CamStampProps) {
                   } catch (err) {
                     console.error(err);
                     const link = document.createElement('a');
-                    link.download = `PHOTO_${Date.now()}.jpeg`;
+                    link.download = `FOTO_${Date.now()}.jpeg`;
                     link.href = sharingPhotoUrl;
                     link.click();
                     setToastMsg("Imagem baixada com sucesso!");
                   }
                 }}
-                className="w-full flex items-center gap-3 px-4 py-3 bg-zinc-800/60 hover:bg-zinc-800 text-zinc-100 rounded-2xl border border-zinc-700/40 text-sm font-bold active:scale-[0.98] transition-all"
+                className="w-full flex items-center gap-3 px-4 py-3 bg-military-900 hover:bg-military-850 text-military-100 rounded-2xl border border-military-750 text-sm font-bold active:scale-[0.98] transition-all"
               >
                 <Download size={16} className="text-emerald-400" />
                 <div className="text-left min-w-0 flex-1">
                   <p className="text-xs font-black">Baixar Foto</p>
-                  <p className="text-[10px] text-zinc-400 font-normal">Salva a foto no dispositivo</p>
+                  <p className="text-[10px] text-military-400 font-normal">Salva a foto no dispositivo</p>
                 </div>
               </button>
             </div>

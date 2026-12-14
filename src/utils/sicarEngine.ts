@@ -5,9 +5,12 @@ import proj4 from 'proj4';
 
 // Register Brazilian and standard CRS definitions in proj4 for bulletproof reprojections
 try {
+  proj4.defs("EPSG:4326", "+proj=longlat +datum=WGS84 +no_defs");
+  proj4.defs("urn:ogc:def:crs:EPSG::4326", "+proj=longlat +datum=WGS84 +no_defs");
   proj4.defs("EPSG:4674", "+proj=longlat +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +no_defs");
   proj4.defs("urn:ogc:def:crs:EPSG::4674", "+proj=longlat +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +no_defs");
   proj4.defs("EPSG:4618", "+proj=longlat +ellps=aust_SA +towgs84=-67.35,3.88,-38.22,0,0,0,0 +no_defs");
+  proj4.defs("urn:ogc:def:crs:EPSG::4618", "+proj=longlat +ellps=aust_SA +towgs84=-67.35,3.88,-38.22,0,0,0,0 +no_defs");
   proj4.defs("EPSG:31988", "+proj=utm +zone=18 +south +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs");
   proj4.defs("EPSG:31989", "+proj=utm +zone=19 +south +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs");
   proj4.defs("EPSG:32718", "+proj=utm +zone=18 +south +datum=WGS84 +units=m +no_defs");
@@ -37,6 +40,8 @@ export interface SicarProperty {
   layerId?: string;
   layerName?: string;
   fileName?: string;
+  // True only for the synthetic demonstrative base (never official data)
+  demonstrativo?: boolean;
 }
 
 export interface SicarLayerInfo {
@@ -46,7 +51,128 @@ export interface SicarLayerInfo {
   geometryType: string;
   loadedAt: Date;
   fileName: string;
-  sourceType: 'zip_shapefile' | 'gpkg' | 'geojson' | 'base_oficial_acre';
+  // 'base_oficial_acre' is a legacy value kept only so layers saved by older
+  // versions still type-check; new demonstrative layers use the value below.
+  sourceType: 'zip_shapefile' | 'gpkg' | 'geojson' | 'base_demonstrativa_acre' | 'base_oficial_acre';
+  // True only for the synthetic demonstrative base (never official data)
+  demonstrativo?: boolean;
+}
+
+// --- Demonstrative (synthetic, NON-official) base identification ---
+export const DEMONSTRATIVE_LAYER_NAME = 'DEMONSTRATIVO_NAO_OFICIAL_CAR_ACRE_EXEMPLO';
+export const DEMONSTRATIVE_FILE_NAME = 'Base_CAR_Acre_DEMONSTRATIVA_NAO_OFICIAL.zip';
+export const DEMONSTRATIVE_DISPLAY_NAME = 'CAR Acre — DEMONSTRATIVO — NÃO OFICIAL (exemplo sintético)';
+
+// Identifiers used by older versions for the synthetic base. Layers already
+// saved with these names must be displayed as demonstrative, never official.
+const LEGACY_DEMONSTRATIVE_IDENTIFIERS = [
+  'SEMA_AC_IMOVEIS_SICAR_OFICIAL',
+  'Base_SICAR_Acre_Oficial',
+  'CAR_SEMA_Acre_Demonstrativo',
+  'demo_acre_car',
+];
+
+export function isDemonstrativeLayerName(name?: string | null): boolean {
+  if (!name) return false;
+  if (LEGACY_DEMONSTRATIVE_IDENTIFIERS.some(id => name.includes(id))) return true;
+  return /demonstrativ/i.test(name) || /n[aã]o[_\s-]?oficial/i.test(name);
+}
+
+export function displayLayerName(name?: string | null): string {
+  if (!name) return '';
+  return isDemonstrativeLayerName(name) ? DEMONSTRATIVE_DISPLAY_NAME : name;
+}
+
+// --- Reprojection to EPSG:4326 (lng/lat) ---
+// Geographic CRSs whose coordinates are already lng/lat degrees.
+const GEOGRAPHIC_EPSG = new Set([4326, 4674, 4618]);
+// Projected CRSs we can reproject from (UTM 18S/19S, SIRGAS 2000 and WGS 84).
+const SUPPORTED_PROJECTED_EPSG = new Set([31988, 31989, 32718, 32719]);
+
+export function parseEpsgCode(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.trunc(value);
+  if (typeof value !== 'string') return null;
+  const match = value.match(/EPSG[:]{1,2}(\d+)/i) || value.match(/^\s*(\d+)\s*$/);
+  if (!match) return null;
+  const code = parseInt(match[1], 10);
+  return Number.isFinite(code) && code > 0 ? code : null;
+}
+
+function collectCoordinates(geom: any, out: number[][]): void {
+  if (!geom || !Array.isArray(geom.coordinates)) return;
+  const walk = (node: any): void => {
+    if (!Array.isArray(node)) return;
+    if (node.length >= 2 && typeof node[0] === 'number' && typeof node[1] === 'number') {
+      out.push(node as number[]);
+      return;
+    }
+    for (const child of node) walk(child);
+  };
+  walk(geom.coordinates);
+}
+
+function reprojectCoordinates(node: any, fromEpsg: number): any {
+  if (!Array.isArray(node)) return node;
+  if (node.length >= 2 && typeof node[0] === 'number' && typeof node[1] === 'number') {
+    const [lng, lat] = proj4(`EPSG:${fromEpsg}`, 'EPSG:4326', [node[0], node[1]]);
+    if (!Number.isFinite(lng) || !Number.isFinite(lat) || Math.abs(lng) > 180 || Math.abs(lat) > 90) {
+      throw new Error(
+        `Falha ao reprojetar coordenadas de EPSG:${fromEpsg} para EPSG:4326 (resultado inválido: ${lng}, ${lat}). Importação cancelada; nenhuma camada foi salva.`
+      );
+    }
+    return [lng, lat, ...node.slice(2)];
+  }
+  return node.map(child => reprojectCoordinates(child, fromEpsg));
+}
+
+/**
+ * Guarantees feature geometries are in lng/lat (EPSG:4326) before saving.
+ * - Coordinates already inside valid lng/lat ranges are returned unchanged
+ *   (geographic CRS, CRS absent, or already converted by the parser, e.g.
+ *   shpjs applying the shapefile .prj).
+ * - Projected coordinates (outside lng/lat ranges) from a known supported
+ *   CRS (UTM 18S/19S) are reprojected to EPSG:4326.
+ * - Projected coordinates with an unknown/unsupported CRS throw a clear
+ *   error so the import is aborted instead of saving a displaced layer.
+ */
+export function normalizeFeaturesToWgs84(
+  features: any[],
+  sourceEpsg: number | null,
+  sourceLabel: string
+): { features: any[]; reprojectedFrom: number | null } {
+  const coords: number[][] = [];
+  for (const feature of features) collectCoordinates(feature?.geometry, coords);
+  const hasProjectedCoords = coords.some(
+    ([x, y]) => !Number.isFinite(x) || !Number.isFinite(y) || Math.abs(x) > 180 || Math.abs(y) > 90
+  );
+  if (!hasProjectedCoords) {
+    return { features, reprojectedFrom: null };
+  }
+
+  if (sourceEpsg !== null && SUPPORTED_PROJECTED_EPSG.has(sourceEpsg)) {
+    const reprojected = features.map(feature => {
+      if (!feature?.geometry?.coordinates) return feature;
+      return {
+        ...feature,
+        geometry: {
+          ...feature.geometry,
+          coordinates: reprojectCoordinates(feature.geometry.coordinates, sourceEpsg),
+        },
+      };
+    });
+    return { features: reprojected, reprojectedFrom: sourceEpsg };
+  }
+
+  const crsDescription = sourceEpsg === null
+    ? 'sistema de coordenadas não identificado no arquivo'
+    : GEOGRAPHIC_EPSG.has(sourceEpsg)
+      ? `EPSG:${sourceEpsg} declarado, mas as coordenadas estão fora das faixas de longitude/latitude (parecem projetadas em metros)`
+      : `EPSG:${sourceEpsg} (projetado, não suportado para reprojeção automática)`;
+  throw new Error(
+    `Coordenadas projetadas detectadas em ${sourceLabel}: ${crsDescription}. ` +
+    'Para não salvar uma camada deslocada no mapa, a importação foi cancelada e nada foi salvo. ' +
+    'Converta a base para EPSG:4326/4674 (longitude/latitude) ou UTM 18S/19S (EPSG:31988, 31989, 32718 ou 32719) e importe novamente.'
+  );
 }
 
 // Point-in-polygon using Ray-Casting algorithm (ST_Contains / ST_Intersects equivalent)
@@ -423,6 +549,10 @@ export async function parseUploadedFile(file: File): Promise<{ properties: Sicar
       features = parsed.features;
     }
 
+    // shpjs reprojects via the .prj when present; if coordinates are still
+    // projected (no/invalid .prj) this throws instead of saving displaced.
+    features = normalizeFeaturesToWgs84(features, null, `shapefile ZIP '${file.name}'`).features;
+
     const properties: SicarProperty[] = [];
     for (let i = 0; i < features.length; i++) {
       const mapped = mapFeatureToSicarProperty(features[i], i);
@@ -459,14 +589,25 @@ export async function parseUploadedFile(file: File): Promise<{ properties: Sicar
     let selectedTable = tables[0];
     let allFeatures: any[] = [];
     let detectedSrid = 'SIRGAS 2000 (EPSG:4674)';
+    let selectedEpsg: number | null = null;
 
     for (const tbl of tables) {
       try {
         const featureDao = geoPackage.getFeatureDao(tbl);
+        let tableEpsg: number | null = null;
+        let tableSrid = detectedSrid;
         if (featureDao.srs) {
-          const srsName = featureDao.srs.srs_name || 'SIRGAS 2000';
-          const srsId = featureDao.srs.srs_id || 4674;
-          detectedSrid = `${srsName} (EPSG:${srsId})`;
+          const srs: any = featureDao.srs;
+          const srsName = srs.srs_name || 'SIRGAS 2000';
+          // Prefer the EPSG authority code; srs_id <= 0 means "undefined" in GeoPackage.
+          tableEpsg = (typeof srs.organization === 'string' && srs.organization.toUpperCase() === 'EPSG')
+            ? parseEpsgCode(srs.organization_coordsys_id)
+            : null;
+          if (tableEpsg === null) tableEpsg = parseEpsgCode(srsName);
+          if (tableEpsg === null && typeof srs.srs_id === 'number' && srs.srs_id > 0) {
+            tableEpsg = srs.srs_id;
+          }
+          tableSrid = tableEpsg !== null ? `${srsName} (EPSG:${tableEpsg})` : srsName;
         }
 
         let feats: any[] = [];
@@ -512,6 +653,8 @@ export async function parseUploadedFile(file: File): Promise<{ properties: Sicar
           if (hasPolys) {
             selectedTable = tbl;
             allFeatures = feats;
+            selectedEpsg = tableEpsg;
+            detectedSrid = tableSrid;
             break;
           }
         }
@@ -523,9 +666,26 @@ export async function parseUploadedFile(file: File): Promise<{ properties: Sicar
     if (allFeatures.length === 0 && tables.length > 0) {
       try {
         allFeatures = (geoPackage as any).queryForGeoJSONFeaturesInTable(selectedTable, undefined);
+        const fallbackSrs: any = geoPackage.getFeatureDao(selectedTable)?.srs;
+        if (fallbackSrs) {
+          selectedEpsg = (typeof fallbackSrs.organization === 'string' && fallbackSrs.organization.toUpperCase() === 'EPSG')
+            ? parseEpsgCode(fallbackSrs.organization_coordsys_id)
+            : parseEpsgCode(fallbackSrs.srs_name)
+              ?? (typeof fallbackSrs.srs_id === 'number' && fallbackSrs.srs_id > 0 ? fallbackSrs.srs_id : null);
+          if (selectedEpsg !== null) {
+            detectedSrid = `${fallbackSrs.srs_name || 'SIRGAS 2000'} (EPSG:${selectedEpsg})`;
+          }
+        }
       } catch (e) {
         console.warn("Erro ao buscar feições da tabela padrão:", e);
       }
+    }
+
+    // Reproject UTM 18S/19S to lng/lat; unknown projected CRS aborts import.
+    const normalizedGpkg = normalizeFeaturesToWgs84(allFeatures, selectedEpsg, `GeoPackage '${file.name}'`);
+    allFeatures = normalizedGpkg.features;
+    if (normalizedGpkg.reprojectedFrom !== null) {
+      detectedSrid = `EPSG:${normalizedGpkg.reprojectedFrom} → EPSG:4326 (reprojetado na importação)`;
     }
 
     const properties: SicarProperty[] = [];
@@ -555,7 +715,16 @@ export async function parseUploadedFile(file: File): Promise<{ properties: Sicar
   if (fileName.endsWith('.geojson') || fileName.endsWith('.json')) {
     const text = new TextDecoder('utf-8').decode(buffer);
     const json = JSON.parse(text);
-    const rawFeatures = json.features || (Array.isArray(json) ? json : [json]);
+    let rawFeatures = json.features || (Array.isArray(json) ? json : [json]);
+
+    // Legacy GeoJSON "crs" member (modern GeoJSON is always EPSG:4326).
+    // CRS84 is lng/lat and needs no reprojection.
+    const crsName = json?.crs?.properties?.name;
+    const sourceEpsg = (typeof crsName === 'string' && /CRS84/i.test(crsName))
+      ? 4326
+      : parseEpsgCode(crsName);
+    const normalizedGeoJson = normalizeFeaturesToWgs84(rawFeatures, sourceEpsg, `GeoJSON '${file.name}'`);
+    rawFeatures = normalizedGeoJson.features;
 
     const properties: SicarProperty[] = [];
     for (let i = 0; i < rawFeatures.length; i++) {
@@ -570,7 +739,9 @@ export async function parseUploadedFile(file: File): Promise<{ properties: Sicar
     const info: SicarLayerInfo = {
       layerName: json.name || file.name.replace(/\.(geojson|json)$/i, ''),
       totalCount: properties.length,
-      srid: 'WGS 84 (EPSG:4326) / GeoJSON',
+      srid: normalizedGeoJson.reprojectedFrom !== null
+        ? `EPSG:${normalizedGeoJson.reprojectedFrom} → EPSG:4326 (reprojetado na importação)`
+        : 'WGS 84 (EPSG:4326) / GeoJSON',
       geometryType: properties[0]?.geometry?.type || 'Polygon',
       loadedAt: new Date(),
       fileName: file.name,
@@ -583,10 +754,10 @@ export async function parseUploadedFile(file: File): Promise<{ properties: Sicar
   throw new Error("Formato não suportado. Por favor, carregue um arquivo .GPKG (GeoPackage), .ZIP (Shapefile SICAR) ou .GEOJSON.");
 }
 
-// Preloaded Demonstrative Acre SICAR Base
-// Contains real Acre properties including the exact coordinate requested by the user:
-// 08°36'25.88"S 69°47'17.47"W (-8.607189, -69.788186)
-// along with overlapping test polygons to test multi-CAR overlap!
+// Preloaded DEMONSTRATIVE Acre base — SYNTHETIC example data, NOT official.
+// Polygons/owners/CAR numbers below are invented for demonstration around
+// 08°36'25.88"S 69°47'17.47"W (-8.607189, -69.788186), including overlapping
+// test polygons. Never present or export this as an official SICAR/SEMA base.
 export function getPreloadedAcreBase(): { properties: SicarProperty[]; info: SicarLayerInfo } {
   // Target coordinate in user prompt:
   // Lat: -8.607189, Lng: -69.788186 (Sena Madureira / AC)
@@ -664,6 +835,8 @@ export function getPreloadedAcreBase(): { properties: SicarProperty[]; info: Sic
       type: 'Feature',
       geometry: { type: 'Polygon', coordinates: poly1 },
       properties: {
+        demonstrativo: 'SIM — DEMONSTRATIVO — NÃO OFICIAL (dado sintético de exemplo)',
+        fonte_dado: 'Base demonstrativa sintética — NÃO OFICIAL, não usar para fiscalização',
         numero_car: 'AC-1200401-E9C57FE89B4847CD8A2A46CB7DE63102',
         cod_imovel: '12004010041289',
         municipio: 'Sena Madureira',
@@ -682,6 +855,8 @@ export function getPreloadedAcreBase(): { properties: SicarProperty[]; info: Sic
       type: 'Feature',
       geometry: { type: 'Polygon', coordinates: polyOverlap },
       properties: {
+        demonstrativo: 'SIM — DEMONSTRATIVO — NÃO OFICIAL (dado sintético de exemplo)',
+        fonte_dado: 'Base demonstrativa sintética — NÃO OFICIAL, não usar para fiscalização',
         numero_car: 'AC-1200401-44B9E381289A4B168CD031FF90B6081E',
         cod_imovel: '12004010087123',
         municipio: 'Sena Madureira',
@@ -700,6 +875,8 @@ export function getPreloadedAcreBase(): { properties: SicarProperty[]; info: Sic
       type: 'Feature',
       geometry: { type: 'Polygon', coordinates: polyRioBranco },
       properties: {
+        demonstrativo: 'SIM — DEMONSTRATIVO — NÃO OFICIAL (dado sintético de exemplo)',
+        fonte_dado: 'Base demonstrativa sintética — NÃO OFICIAL, não usar para fiscalização',
         numero_car: 'AC-1200401-8A1C52E99120489AB812C4517823901A',
         cod_imovel: '12004010019821',
         municipio: 'Rio Branco',
@@ -717,6 +894,8 @@ export function getPreloadedAcreBase(): { properties: SicarProperty[]; info: Sic
       type: 'Feature',
       geometry: { type: 'Polygon', coordinates: polyXapuri },
       properties: {
+        demonstrativo: 'SIM — DEMONSTRATIVO — NÃO OFICIAL (dado sintético de exemplo)',
+        fonte_dado: 'Base demonstrativa sintética — NÃO OFICIAL, não usar para fiscalização',
         numero_car: 'AC-1200708-3E901F258B6D4C618A123E09D690184A',
         cod_imovel: '12007080004912',
         municipio: 'Xapuri',
@@ -734,6 +913,8 @@ export function getPreloadedAcreBase(): { properties: SicarProperty[]; info: Sic
       type: 'Feature',
       geometry: { type: 'Polygon', coordinates: polyCzS },
       properties: {
+        demonstrativo: 'SIM — DEMONSTRATIVO — NÃO OFICIAL (dado sintético de exemplo)',
+        fonte_dado: 'Base demonstrativa sintética — NÃO OFICIAL, não usar para fiscalização',
         numero_car: 'AC-1200203-7D1E8F29A45B4B1889C5D08B1F8E3992',
         cod_imovel: '12002030023419',
         municipio: 'Cruzeiro do Sul',
@@ -751,6 +932,8 @@ export function getPreloadedAcreBase(): { properties: SicarProperty[]; info: Sic
       type: 'Feature',
       geometry: { type: 'Polygon', coordinates: polyTarauaca },
       properties: {
+        demonstrativo: 'SIM — DEMONSTRATIVO — NÃO OFICIAL (dado sintético de exemplo)',
+        fonte_dado: 'Base demonstrativa sintética — NÃO OFICIAL, não usar para fiscalização',
         numero_car: 'AC-1200500-FA3294E8019C4DC28970B205D90F3B40',
         cod_imovel: '12005000015672',
         municipio: 'Tarauacá',
@@ -769,17 +952,23 @@ export function getPreloadedAcreBase(): { properties: SicarProperty[]; info: Sic
   const properties: SicarProperty[] = [];
   for (let i = 0; i < rawFeatures.length; i++) {
     const mapped = mapFeatureToSicarProperty(rawFeatures[i], i);
-    if (mapped) properties.push(mapped);
+    if (mapped) {
+      mapped.demonstrativo = true;
+      mapped.layerName = DEMONSTRATIVE_LAYER_NAME;
+      mapped.fileName = DEMONSTRATIVE_FILE_NAME;
+      properties.push(mapped);
+    }
   }
 
   const info: SicarLayerInfo = {
-    layerName: 'SEMA_AC_IMOVEIS_SICAR_OFICIAL',
+    layerName: DEMONSTRATIVE_LAYER_NAME,
     totalCount: properties.length,
     srid: 'SIRGAS 2000 (EPSG:4674)',
     geometryType: 'MultiPolygon',
     loadedAt: new Date(),
-    fileName: 'Base_SICAR_Acre_Oficial.zip',
-    sourceType: 'base_oficial_acre',
+    fileName: DEMONSTRATIVE_FILE_NAME,
+    sourceType: 'base_demonstrativa_acre',
+    demonstrativo: true,
   };
 
   return { properties, info };

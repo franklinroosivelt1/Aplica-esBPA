@@ -1,5 +1,12 @@
-import { useState, useEffect } from 'react';
-import { ClipboardList, Plus, Trash2, ChevronLeft, LayoutGrid, Trees, Info } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { ClipboardList, Plus, Trash2, ChevronLeft, LayoutGrid, Trees, Info, AlertTriangle, X } from 'lucide-react';
+import {
+  calculateBlocoVolume,
+  calculateToraVolume,
+  toraMeanDiameters,
+  validateCubagemFields,
+  volumeWithDiscount,
+} from '../utils/cubagem';
 
 interface WoodEntry {
   id: string;
@@ -22,23 +29,92 @@ interface CubagemBPAProps {
   onBack: () => void;
 }
 
+interface NumericFieldProps {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  error?: string;
+  placeholder?: string;
+}
+
+// Campo de medida: texto com teclado decimal para aceitar vírgula
+// (type="number" rejeita vírgula em vários teclados/navegadores).
+function NumericField({ label, value, onChange, error, placeholder }: NumericFieldProps) {
+  return (
+    <div className="space-y-2">
+      <label className="text-[10px] font-black text-military-400 uppercase tracking-[0.2em] px-1">{label}</label>
+      <input
+        type="text"
+        inputMode="decimal"
+        autoComplete="off"
+        value={value}
+        onChange={e => onChange(e.target.value)}
+        aria-invalid={Boolean(error)}
+        className={`w-full bg-military-900 border rounded-2xl px-5 py-4 text-military-100 focus:outline-none transition-colors font-mono ${error ? 'border-red-500 focus:border-red-500' : 'border-military-700 focus:border-military-500'}`}
+        placeholder={placeholder}
+      />
+      {error && (
+        <p role="alert" className="text-xs font-bold text-red-600 leading-snug px-1">{error}</p>
+      )}
+    </div>
+  );
+}
+
 export default function CubagemBPA({ onBack }: CubagemBPAProps) {
   const [activeTab, setActiveTab] = useState<'tora' | 'bloco'>('tora');
-  const [entries, setEntries] = useState<WoodEntry[]>(() => {
-    const saved = localStorage.getItem('bpa_wood_entries');
-    return saved ? JSON.parse(saved) : [];
+  // Same storage key/format as before ('bpa_wood_entries': WoodEntry[]).
+  // A corrupt saved value no longer breaks the module, and it is not
+  // overwritten until the user actually changes the list.
+  const [initialData] = useState<{ entries: WoodEntry[]; loadError: string | null }>(() => {
+    try {
+      const saved = localStorage.getItem('bpa_wood_entries');
+      if (!saved) return { entries: [], loadError: null };
+      const parsed = JSON.parse(saved);
+      if (!Array.isArray(parsed)) {
+        return {
+          entries: [],
+          loadError: 'Os registros de cubagem salvos neste aparelho estão ilegíveis e não foram apagados. Novos lançamentos substituirão esse conteúdo ao salvar.',
+        };
+      }
+      return { entries: parsed as WoodEntry[], loadError: null };
+    } catch (e) {
+      console.warn('Erro ao ler registros de cubagem salvos:', e);
+      return {
+        entries: [],
+        loadError: 'Os registros de cubagem salvos neste aparelho estão ilegíveis e não foram apagados. Novos lançamentos substituirão esse conteúdo ao salvar.',
+      };
+    }
   });
+  const [entries, setEntries] = useState<WoodEntry[]>(initialData.entries);
+  const [saveError, setSaveError] = useState<string | null>(initialData.loadError);
+  // Reference of the list as loaded/last saved: the effect only writes when
+  // the user actually changed the list, so a corrupt saved value (or an
+  // unchanged list on remount) is never overwritten by the initial state.
+  const lastPersistedEntriesRef = useRef(initialData.entries);
 
   useEffect(() => {
+    if (entries === lastPersistedEntriesRef.current) return;
+    lastPersistedEntriesRef.current = entries;
     try {
       localStorage.setItem('bpa_wood_entries', JSON.stringify(entries));
+      setSaveError(null);
     } catch (e) {
       console.warn("localStorage setItem failed:", e);
+      setSaveError('Não foi possível salvar os registros de cubagem neste aparelho (armazenamento cheio ou indisponível). Eles continuam na tela, mas podem se perder ao fechar o aplicativo. Libere espaço no aparelho e faça um novo lançamento para tentar salvar de novo.');
     }
   }, [entries]);
 
   // Shared fields
   const [species, setSpecies] = useState('');
+  // Mensagens de validação por campo, mostradas ao tentar adicionar.
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const clearFieldError = (key: string) =>
+    setFieldErrors(prev => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
 
   // Tora fields
   const [lengthTora, setLengthTora] = useState('');
@@ -52,30 +128,52 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
   const [widthBloco, setWidthBloco] = useState('');
   const [heightBloco, setHeightBloco] = useState('');
 
-  const calculateToraVolume = () => {
-    const l = parseFloat(lengthTora);
-    const vD1 = parseFloat(d1);
-    const vD2 = parseFloat(d2);
-    const vD3 = parseFloat(d3);
-    const vD4 = parseFloat(d4);
+  // Validação/prévia dos campos atuais (aceita vírgula decimal).
+  const toraCheck = validateCubagemFields({
+    length: { raw: lengthTora, spec: { label: 'Comprimento da tora', kind: 'comprimentoM' } },
+    d1: { raw: d1, spec: { label: 'Diâmetro D1 (topo)', kind: 'diametroCm' } },
+    d2: { raw: d2, spec: { label: 'Diâmetro D2 (topo)', kind: 'diametroCm' } },
+    d3: { raw: d3, spec: { label: 'Diâmetro D3 (base)', kind: 'diametroCm' } },
+    d4: { raw: d4, spec: { label: 'Diâmetro D4 (base)', kind: 'diametroCm' } },
+  });
+  const blocoCheck = validateCubagemFields({
+    length: { raw: lengthBloco, spec: { label: 'Comprimento do bloco', kind: 'comprimentoM' } },
+    width: { raw: widthBloco, spec: { label: 'Largura do bloco', kind: 'dimensaoBlocoM' } },
+    height: { raw: heightBloco, spec: { label: 'Altura do bloco', kind: 'dimensaoBlocoM' } },
+  });
 
-    if (isNaN(l) || isNaN(vD1) || isNaN(vD2) || isNaN(vD3) || isNaN(vD4)) return;
+  const toraPreview =
+    toraCheck.isValid
+      ? calculateToraVolume(
+          toraCheck.values.length!,
+          toraCheck.values.d1!,
+          toraCheck.values.d2!,
+          toraCheck.values.d3!,
+          toraCheck.values.d4!,
+        )
+      : null;
+  const blocoPreview =
+    blocoCheck.isValid
+      ? calculateBlocoVolume(blocoCheck.values.length!, blocoCheck.values.width!, blocoCheck.values.height!)
+      : null;
 
-    // Diâmetro médio topo e base
-    const dTop = (vD1 + vD2) / 2;
-    const dBase = (vD3 + vD4) / 2;
+  const handleAddTora = () => {
+    if (!toraCheck.isValid) {
+      setFieldErrors(toraCheck.errors as Record<string, string>);
+      return;
+    }
+    setFieldErrors({});
+    const l = toraCheck.values.length!;
+    const vD1 = toraCheck.values.d1!;
+    const vD2 = toraCheck.values.d2!;
+    const vD3 = toraCheck.values.d3!;
+    const vD4 = toraCheck.values.d4!;
+    const { dTop, dBase } = toraMeanDiameters(vD1, vD2, vD3, vD4);
 
-    // Áreas (em metros quadrados, diâmetro está em cm)
-    const areaTop = Math.PI * Math.pow((dTop / 100) / 2, 2);
-    const areaBase = Math.PI * Math.pow((dBase / 100) / 2, 2);
-
-    // Método Smalian
-    const volume = ((areaTop + areaBase) / 2) * l;
-    
     const newEntry: WoodEntry = {
       id: crypto.randomUUID(),
       type: 'tora',
-      volume,
+      volume: calculateToraVolume(l, vD1, vD2, vD3, vD4),
       details: `${l}m | Topo: ${dTop.toFixed(1)}cm | Base: ${dBase.toFixed(1)}cm`,
       species: species || 'Não informada',
       createdAt: Date.now(),
@@ -87,31 +185,30 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
       d4: vD4
     };
 
-    setEntries(prev => {
-      const updated = [newEntry, ...prev];
-      return updated.slice(0, 50); // Keep only the latest 50
-    });
+    // No record limit: old entries are never deleted silently.
+    // A espécie é mantida para o próximo lançamento da mesma madeira.
+    setEntries(prev => [newEntry, ...prev]);
     setLengthTora('');
     setD1('');
     setD2('');
     setD3('');
     setD4('');
-    setSpecies('');
   };
 
-  const calculateBlocoVolume = () => {
-    const l = parseFloat(lengthBloco);
-    const w = parseFloat(widthBloco);
-    const h = parseFloat(heightBloco);
-
-    if (isNaN(l) || isNaN(w) || isNaN(h)) return;
-
-    const volume = l * w * h;
+  const handleAddBloco = () => {
+    if (!blocoCheck.isValid) {
+      setFieldErrors(blocoCheck.errors as Record<string, string>);
+      return;
+    }
+    setFieldErrors({});
+    const l = blocoCheck.values.length!;
+    const w = blocoCheck.values.width!;
+    const h = blocoCheck.values.height!;
 
     const newEntry: WoodEntry = {
       id: crypto.randomUUID(),
       type: 'bloco',
-      volume,
+      volume: calculateBlocoVolume(l, w, h),
       details: `${l}m x ${w}m x ${h}m`,
       species: species || 'Não informada',
       createdAt: Date.now(),
@@ -121,14 +218,12 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
       height: h
     };
 
-    setEntries(prev => {
-      const updated = [newEntry, ...prev];
-      return updated.slice(0, 50); // Keep only the latest 50
-    });
+    // No record limit: old entries are never deleted silently.
+    // A espécie é mantida para o próximo lançamento da mesma madeira.
+    setEntries(prev => [newEntry, ...prev]);
     setLengthBloco('');
     setWidthBloco('');
     setHeightBloco('');
-    setSpecies('');
   };
 
   const filteredEntries = entries.filter(e => e.type === activeTab);
@@ -179,17 +274,31 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
         <p className="text-xs text-military-400 font-bold uppercase tracking-widest leading-none">Madeiras BPA</p>
       </div>
 
+      {saveError && (
+        <div role="alert" className="bg-red-950/95 text-white border border-red-500 px-4 py-3 rounded-2xl shadow-2xl flex items-start gap-3">
+          <AlertTriangle size={18} className="text-red-400 shrink-0 mt-0.5" />
+          <p className="text-xs font-bold leading-snug flex-1">{saveError}</p>
+          <button
+            onClick={() => setSaveError(null)}
+            className="p-1 bg-white/10 hover:bg-white/20 rounded-full shrink-0 cursor-pointer"
+            title="Fechar aviso"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {/* Tabs */}
-      <div className="flex bg-military-800 p-1 rounded-2xl border border-military-700 shadow-lg">
+      <div className="flex bg-military-800 p-1 rounded-full border border-military-750 shadow-sm">
         <button 
-          onClick={() => setActiveTab('tora')}
-          className={`flex-1 flex items-center justify-center gap-2 py-4 rounded-xl text-xs font-black uppercase tracking-tight transition-all ${activeTab === 'tora' ? 'bg-military-600 text-white shadow-md' : 'text-military-400 hover:text-military-200'}`}
+          onClick={() => { setActiveTab('tora'); setFieldErrors({}); }}
+          className={`flex-1 flex items-center justify-center gap-2 py-3.5 rounded-full text-xs font-black uppercase tracking-tight transition-all ${activeTab === 'tora' ? 'bg-military-600 text-white shadow-md' : 'text-military-400 hover:text-military-200'}`}
         >
           <Trees size={16} /> Cubagem em Tora
         </button>
         <button 
-          onClick={() => setActiveTab('bloco')}
-          className={`flex-1 flex items-center justify-center gap-2 py-4 rounded-xl text-xs font-black uppercase tracking-tight transition-all ${activeTab === 'bloco' ? 'bg-military-600 text-white shadow-md' : 'text-military-400 hover:text-military-200'}`}
+          onClick={() => { setActiveTab('bloco'); setFieldErrors({}); }}
+          className={`flex-1 flex items-center justify-center gap-2 py-3.5 rounded-full text-xs font-black uppercase tracking-tight transition-all ${activeTab === 'bloco' ? 'bg-military-600 text-white shadow-md' : 'text-military-400 hover:text-military-200'}`}
         >
           <LayoutGrid size={16} /> Blocos / Serrada
         </button>
@@ -204,83 +313,106 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
             className="w-full bg-military-900 border border-military-700 rounded-2xl px-5 py-4 text-military-100 focus:outline-none focus:border-military-500 transition-colors"
             placeholder="Ex: Ipê, Mogno, Cedro..."
           />
+          <p className="text-[11px] text-military-400 px-1">A espécie é mantida entre lançamentos — apague ou troque quando mudar a madeira.</p>
         </div>
 
         {activeTab === 'tora' ? (
           <>
-            <div className="space-y-2">
-              <label className="text-[10px] font-black text-military-400 uppercase tracking-[0.2em] px-1">Comprimento da Tora (m)</label>
-              <input 
-                type="number" step="0.01" value={lengthTora} onChange={e => setLengthTora(e.target.value)}
-                className="w-full bg-military-900 border border-military-700 rounded-2xl px-5 py-4 text-military-100 focus:outline-none focus:border-military-500 transition-colors font-mono"
-                placeholder="Ex: 5.40"
+            <NumericField
+              label="Comprimento da Tora (m)"
+              value={lengthTora}
+              onChange={v => { setLengthTora(v); clearFieldError('length'); }}
+              error={fieldErrors.length}
+              placeholder="Ex: 5,40"
+            />
+            <div className="grid grid-cols-2 gap-4">
+              <NumericField
+                label="D1 (Topo cm)"
+                value={d1}
+                onChange={v => { setD1(v); clearFieldError('d1'); }}
+                error={fieldErrors.d1}
+                placeholder="Ex: 45"
+              />
+              <NumericField
+                label="D2 (Topo cm)"
+                value={d2}
+                onChange={v => { setD2(v); clearFieldError('d2'); }}
+                error={fieldErrors.d2}
+                placeholder="Ex: 43"
               />
             </div>
             <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <label className="text-[10px] font-black text-military-400 uppercase tracking-[0.2em] px-1">D1 (Topo cm)</label>
-                <input 
-                  type="number" value={d1} onChange={e => setD1(e.target.value)}
-                  className="w-full bg-military-900 border border-military-700 rounded-2xl px-5 py-4 text-military-100 font-mono"
-                />
-              </div>
-              <div className="space-y-2">
-                <label className="text-[10px] font-black text-military-400 uppercase tracking-[0.2em] px-1">D2 (Topo cm)</label>
-                <input 
-                  type="number" value={d2} onChange={e => setD2(e.target.value)}
-                  className="w-full bg-military-900 border border-military-700 rounded-2xl px-5 py-4 text-military-100 font-mono"
-                />
-              </div>
+              <NumericField
+                label="D3 (Base cm)"
+                value={d3}
+                onChange={v => { setD3(v); clearFieldError('d3'); }}
+                error={fieldErrors.d3}
+                placeholder="Ex: 58"
+              />
+              <NumericField
+                label="D4 (Base cm)"
+                value={d4}
+                onChange={v => { setD4(v); clearFieldError('d4'); }}
+                error={fieldErrors.d4}
+                placeholder="Ex: 56"
+              />
             </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <label className="text-[10px] font-black text-military-400 uppercase tracking-[0.2em] px-1">D3 (Base cm)</label>
-                <input 
-                  type="number" value={d3} onChange={e => setD3(e.target.value)}
-                  className="w-full bg-military-900 border border-military-700 rounded-2xl px-5 py-4 text-military-100 font-mono"
-                />
+            {toraPreview !== null && (
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[10px] font-black uppercase tracking-widest text-military-400">
+                  Prévia (Smalian)
+                  <span className="block normal-case tracking-normal font-bold text-military-500 mt-0.5">
+                    Topo médio {toraMeanDiameters(toraCheck.values.d1!, toraCheck.values.d2!, toraCheck.values.d3!, toraCheck.values.d4!).dTop.toFixed(1)} cm • Base média {toraMeanDiameters(toraCheck.values.d1!, toraCheck.values.d2!, toraCheck.values.d3!, toraCheck.values.d4!).dBase.toFixed(1)} cm
+                  </span>
+                </span>
+                <span className="w-24 h-24 shrink-0 rounded-full border-4 border-emerald-500/70 bg-emerald-50 flex flex-col items-center justify-center text-center">
+                  <span className="text-base font-bold font-mono text-military-300 leading-none">{toraPreview.toFixed(4)}</span>
+                  <span className="text-[10px] font-black uppercase tracking-widest text-emerald-700 mt-1">m³</span>
+                </span>
               </div>
-              <div className="space-y-2">
-                <label className="text-[10px] font-black text-military-400 uppercase tracking-[0.2em] px-1">D4 (Base cm)</label>
-                <input 
-                  type="number" value={d4} onChange={e => setD4(e.target.value)}
-                  className="w-full bg-military-900 border border-military-700 rounded-2xl px-5 py-4 text-military-100 font-mono"
-                />
-              </div>
-            </div>
-            <button 
-              onClick={calculateToraVolume}
-              className="w-full bg-military-600 hover:bg-military-500 text-white font-black py-5 rounded-2xl shadow-xl transition-all active:scale-[0.98] uppercase text-sm tracking-widest"
+            )}
+            <button
+              onClick={handleAddTora}
+              className="w-full bg-military-600 hover:bg-military-500 text-white font-black py-5 rounded-2xl shadow-xl transition-all active:scale-[0.98] uppercase text-sm tracking-widest cursor-pointer"
             >
               Adicionar à Lista
             </button>
           </>
         ) : (
           <>
-            <div className="space-y-2">
-              <label className="text-[10px] font-black text-military-400 uppercase tracking-[0.2em] px-1">Comprimento (m)</label>
-              <input 
-                type="number" step="0.01" value={lengthBloco} onChange={e => setLengthBloco(e.target.value)}
-                className="w-full bg-military-900 border border-military-700 rounded-2xl px-5 py-4 text-military-100 font-mono"
-              />
-            </div>
-            <div className="space-y-2">
-              <label className="text-[10px] font-black text-military-400 uppercase tracking-[0.2em] px-1">Largura (m)</label>
-              <input 
-                type="number" step="0.01" value={widthBloco} onChange={e => setWidthBloco(e.target.value)}
-                className="w-full bg-military-900 border border-military-700 rounded-2xl px-5 py-4 text-military-100 font-mono"
-              />
-            </div>
-            <div className="space-y-2">
-              <label className="text-[10px] font-black text-military-400 uppercase tracking-[0.2em] px-1">Altura (m)</label>
-              <input 
-                type="number" step="0.01" value={heightBloco} onChange={e => setHeightBloco(e.target.value)}
-                className="w-full bg-military-900 border border-military-700 rounded-2xl px-5 py-4 text-military-100 font-mono"
-              />
-            </div>
-            <button 
-              onClick={calculateBlocoVolume}
-              className="w-full bg-military-600 hover:bg-military-500 text-white font-black py-5 rounded-2xl shadow-xl transition-all active:scale-[0.98] uppercase text-sm tracking-widest"
+            <NumericField
+              label="Comprimento (m)"
+              value={lengthBloco}
+              onChange={v => { setLengthBloco(v); clearFieldError('length'); }}
+              error={fieldErrors.length}
+              placeholder="Ex: 4,00"
+            />
+            <NumericField
+              label="Largura (m)"
+              value={widthBloco}
+              onChange={v => { setWidthBloco(v); clearFieldError('width'); }}
+              error={fieldErrors.width}
+              placeholder="Ex: 0,30"
+            />
+            <NumericField
+              label="Altura (m)"
+              value={heightBloco}
+              onChange={v => { setHeightBloco(v); clearFieldError('height'); }}
+              error={fieldErrors.height}
+              placeholder="Ex: 0,25"
+            />
+            {blocoPreview !== null && (
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[10px] font-black uppercase tracking-widest text-military-400">Prévia do volume</span>
+                <span className="w-24 h-24 shrink-0 rounded-full border-4 border-emerald-500/70 bg-emerald-50 flex flex-col items-center justify-center text-center">
+                  <span className="text-base font-bold font-mono text-military-300 leading-none">{blocoPreview.toFixed(4)}</span>
+                  <span className="text-[10px] font-black uppercase tracking-widest text-emerald-700 mt-1">m³</span>
+                </span>
+              </div>
+            )}
+            <button
+              onClick={handleAddBloco}
+              className="w-full bg-military-600 hover:bg-military-500 text-white font-black py-5 rounded-2xl shadow-xl transition-all active:scale-[0.98] uppercase text-sm tracking-widest cursor-pointer"
             >
               Adicionar à Lista
             </button>
@@ -311,7 +443,7 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
            <div className="space-y-3 pt-2">
              <div className="flex justify-between items-center px-2">
                 <span className="text-[10px] font-black uppercase tracking-tighter text-military-400">Total com Desconto (10%):</span>
-                <span className="text-lg font-bold font-mono text-military-100">{(totalVolume * 0.9).toFixed(4)} m³</span>
+                <span className="text-lg font-bold font-mono text-military-100">{volumeWithDiscount(totalVolume, 10).toFixed(4)} m³</span>
              </div>
              
              <div className="flex justify-between items-start px-2">
@@ -322,7 +454,7 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
                     <span className="text-[7px] uppercase font-bold text-military-450 tracking-tighter">Resol. CONAMA 411/09, ART 9º, § 7</span>
                   </div>
                 </div>
-                <span className="text-lg font-bold font-mono text-military-100">{(totalVolume * 0.7).toFixed(4)} m³</span>
+                <span className="text-lg font-bold font-mono text-military-100">{volumeWithDiscount(totalVolume, 30).toFixed(4)} m³</span>
              </div>
            </div>
         </div>

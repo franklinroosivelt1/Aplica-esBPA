@@ -1,23 +1,32 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+/* Fontes do sistema: nenhuma fonte externa, para o aplicativo abrir
+   igual offline e sem depender de cache de terceiros. */
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
-  
-  --color-military-950: #fbfcfb;
-  --color-military-900: #f4f7f3; /* Limpo, tom claro para fundos */
-  --color-military-850: #e9ede7; /* Cinza oliva muito suave */
-  --color-military-800: #ffffff; /* Fundo de card puro ou branco */
-  --color-military-750: #e2e8e1; /* Divisores e bordas leves */
-  --color-military-700: #cbd2c9; /* Bordas um nível mais fortes */
-  --color-military-600: #7d8f7b; /* Texto secundário ou ícones desativados */
-  --color-military-500: #3c5e3c; /* Verde oliva principal acadêmico */
-  --color-military-450: #2d482d; /* Verde oliva escuro militar */
-  --color-military-400: #223321; /* Texto secundário forte, legível */
-  --color-military-300: #234723; /* Botões principais, links e títulos */
-  --color-military-200: #102410; /* Hover de botões, verde bem profundo */
-  --color-military-100: #0d140c; /* Tom quase preto para contraste supremo */
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* Estilo 5 aprovado: fundo claro cinza-azulado, paleta restrita
+     azul-petróleo / verde-esmeralda / azul suave, sem poluição visual.
+     Os nomes "military" foram mantidos para não reescrever todas as
+     classes; só os valores mudaram (mesmos papéis claro/escuro). */
+  --color-military-950: #f7fafc; /* quase branco azulado: campos / texto sobre botão escuro */
+  --color-military-900: #edf2f5; /* fundo claro cinza-azulado */
+  --color-military-850: #e1eaef; /* superfície suave */
+  --color-military-800: #ffffff; /* cartão branco */
+  --color-military-750: #d3dfe6; /* divisores e bordas leves */
+  --color-military-700: #b7cbd6; /* bordas um nível mais fortes */
+  --color-military-650: #8fb0c0;
+  --color-military-600: #14707f; /* azul-petróleo: ação principal */
+  --color-military-500: #0e9f6e; /* verde-esmeralda: destaque/ação */
+  --color-military-450: #38606e; /* texto secundário forte */
+  --color-military-400: #2c4a57; /* texto secundário legível */
+  --color-military-350: #1d4252;
+  --color-military-300: #123c4d; /* azul-petróleo profundo: títulos/botões */
+  --color-military-205: #0e3444;
+  --color-military-202: #0e3444;
+  --color-military-200: #0d2f3e; /* hover profundo */
+  --color-military-100: #0a2531; /* quase preto azulado: contraste supremo */
 }
 
 @layer base {

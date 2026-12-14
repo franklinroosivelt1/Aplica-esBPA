@@ -12,19 +12,30 @@ import {createRoot} from 'react-dom/client';
 import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
-import 'leaflet/dist/leaflet.css';
+import { markPwaCacheReady, setPwaUpdateAvailable } from './utils/pwaState';
+import { initNativeBridge, isNativeApp } from './utils/native';
 
-// Register Service Worker immediately for 100% off-grid reliability
-registerSW({
+// Dentro do APK (Capacitor) os arquivos já estão no aparelho: sem service
+// worker e sem banner de atualização (atualizar = instalar novo APK).
+// Na web/PWA o comportamento continua o mesmo.
+initNativeBridge();
+
+// Service worker com atualização confirmada (registerType: 'prompt').
+// Quando uma nova versão baixa, ela aguarda: a versão atual continua
+// funcionando, inclusive offline, até o usuário tocar "Atualizar agora"
+// no banner. A função de atualização fica guardada em pwaState.
+const updateSW = isNativeApp() ? async () => undefined : registerSW({
   immediate: true,
   onNeedRefresh() {
-    console.log('[BPA PWA] Nova versão detectada');
+    console.log('[BPA PWA] Nova versão baixada, aguardando confirmação do usuário');
+    setPwaUpdateAvailable(updateSW);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('pwa-update-available'));
     }
   },
   onOfflineReady() {
-    console.log('[BPA PWA] Aplicativo 100% pronto para uso off-line');
+    console.log('[BPA PWA] Arquivos do aplicativo em cache para uso offline');
+    markPwaCacheReady();
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('pwa-offline-ready'));
     }
@@ -104,12 +115,10 @@ class OfflineCacheErrorBoundary extends React.Component<ErrorBoundaryProps, Erro
 
             <div>
               <h2 className="text-base font-black uppercase tracking-wider text-military-100">
-                {isOffline ? 'Rede Indisponível' : 'Recuperação Off-line'}
+                Recuperação do Aplicativo
               </h2>
               <p className="text-xs text-military-300 mt-2 leading-relaxed">
-                {isOffline
-                  ? 'Dispositivo sem conexão com a rede. Carregando a versão em cache local do aplicativo para operação contínua em campo.'
-                  : 'Falha momentânea de rede. Deseja forçar o carregamento da versão armazenada em cache do aplicativo?'}
+                Algo interrompeu o aplicativo. Recarregue para continuar de onde parou; seus dados salvos neste aparelho são mantidos.
               </p>
             </div>
 
@@ -119,7 +128,7 @@ class OfflineCacheErrorBoundary extends React.Component<ErrorBoundaryProps, Erro
                 onClick={this.forceCachedApp}
                 className="w-full py-3 px-4 bg-military-300 hover:bg-military-200 text-military-950 font-black text-xs uppercase tracking-wider rounded-xl shadow-lg transition-all active:scale-95 cursor-pointer"
               >
-                Carregar Versão em Cache Off-line
+                Recarregar Aplicativo
               </button>
 
               <button
@@ -132,7 +141,7 @@ class OfflineCacheErrorBoundary extends React.Component<ErrorBoundaryProps, Erro
             </div>
 
             <p className="text-[10px] font-mono text-military-450 uppercase tracking-widest pt-1">
-              BPA • Operação Autônoma Off-line
+              Aplicações BPA
             </p>
           </div>
         </div>

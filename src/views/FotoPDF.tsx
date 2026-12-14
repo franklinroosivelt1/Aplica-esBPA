@@ -36,6 +36,87 @@ interface PdfSheet {
 
 const makeSheetId = () => `sheet_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
+// --- Draft persistence (IndexedDB: BpaFotoPdfDB / draft) ---
+// The sheets array (photo dataURLs included) is saved automatically on every
+// change and restored when the module reopens, so closing the app no longer
+// loses the document being assembled. Writes resolve only when the
+// transaction completes, so failures can be reported to the user.
+const DRAFT_DB_NAME = 'BpaFotoPdfDB';
+const DRAFT_STORE = 'draft';
+const DRAFT_KEY = 'current';
+
+interface DraftRecord {
+  key: string;
+  sheets: PdfSheet[];
+  updatedAt: number;
+}
+
+function openDraftDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (!('indexedDB' in window)) {
+      reject(new Error('IndexedDB indisponível neste navegador.'));
+      return;
+    }
+    const request = indexedDB.open(DRAFT_DB_NAME, 1);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(DRAFT_STORE)) {
+        db.createObjectStore(DRAFT_STORE, { keyPath: 'key' });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error('Erro ao abrir o banco do rascunho.'));
+  });
+}
+
+async function idbDraftLoad(): Promise<PdfSheet[] | null> {
+  const db = await openDraftDb();
+  try {
+    const record = await new Promise<DraftRecord | undefined>((resolve, reject) => {
+      const request = db.transaction(DRAFT_STORE, 'readonly').objectStore(DRAFT_STORE).get(DRAFT_KEY);
+      request.onsuccess = () => resolve(request.result as DraftRecord | undefined);
+      request.onerror = () => reject(request.error ?? new Error('Erro ao ler o rascunho.'));
+    });
+    if (!record || !Array.isArray(record.sheets)) return null;
+    // Validate the restored shape; drop anything malformed instead of breaking.
+    const sheets: PdfSheet[] = [];
+    for (const sheet of record.sheets) {
+      if (!sheet || !Array.isArray(sheet.photos)) continue;
+      const photos = sheet.photos.filter((photo): photo is string => typeof photo === 'string');
+      if (photos.length === 0) continue;
+      sheets.push({
+        id: typeof sheet.id === 'string' && sheet.id ? sheet.id : makeSheetId(),
+        slotCount: sheet.slotCount === 2 ? 2 : 1,
+        photos,
+      });
+    }
+    return sheets;
+  } finally {
+    db.close();
+  }
+}
+
+async function idbDraftSave(sheets: PdfSheet[]): Promise<void> {
+  const db = await openDraftDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(DRAFT_STORE, 'readwrite');
+      const store = tx.objectStore(DRAFT_STORE);
+      if (sheets.length === 0) {
+        store.delete(DRAFT_KEY);
+      } else {
+        const record: DraftRecord = { key: DRAFT_KEY, sheets, updatedAt: Date.now() };
+        store.put(record);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Erro ao salvar o rascunho.'));
+      tx.onabort = () => reject(tx.error ?? new Error('Gravação do rascunho cancelada.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
 const getDefaultPdfName = () => {
   const d = new Date();
   const y = d.getFullYear();
@@ -107,6 +188,10 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
   const [hasPermission, setHasPermission] = useState<boolean | null>(null);
   const [generatedPdfUrl, setGeneratedPdfUrl] = useState<string | null>(null);
   const [pdfFileName, setPdfFileName] = useState<string>(getDefaultPdfName);
+  const [draftError, setDraftError] = useState<string | null>(null);
+  // Saving only starts after the saved draft has been loaded, so the initial
+  // empty state can never overwrite a draft from a previous session.
+  const [draftHydrated, setDraftHydrated] = useState(false);
 
   // Detail modal state
   const [selectedPhotoLoc, setSelectedPhotoLoc] = useState<{ sheetId: string; photoIdx: number } | null>(null);
@@ -127,6 +212,18 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const slotFileInputRef = useRef<HTMLInputElement>(null);
   const slotTargetSheetRef = useRef<string | null>(null);
+  // Serializes draft writes so a slow write can never overwrite a newer one.
+  const draftSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const draftClearedRef = useRef(false);
+  const draftErrorIsSaveRef = useRef(false);
+  // The initial (empty) sheets array / last array queued for saving: the
+  // autosave only writes real changes, so an unreadable saved draft is never
+  // deleted by the initial empty state, photos added while the draft was
+  // still loading are saved, and emptying the document later (a new array)
+  // still deletes the draft as intended.
+  const initialSheetsRef = useRef<PdfSheet[] | null>(null);
+  if (initialSheetsRef.current === null) initialSheetsRef.current = sheets;
+  const draftBaselineRef = useRef<PdfSheet[] | null>(null);
   const cropImgRef = useRef<HTMLImageElement>(null);
   const cropDragRef = useRef<{
     mode: 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'w' | 'e';
@@ -136,6 +233,58 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
     rectW: number;
     rectH: number;
   } | null>(null);
+
+  // Restore the saved draft once, on mount.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const restored = await idbDraftLoad();
+        if (!cancelled && restored && restored.length > 0 && !draftClearedRef.current) {
+          // Merge instead of overwriting anything added while loading.
+          setSheets(prev => (prev.length === 0 ? restored : [...restored, ...prev]));
+        }
+      } catch (e) {
+        console.error('Erro ao restaurar o rascunho (IndexedDB):', e);
+        if (!cancelled) {
+          draftErrorIsSaveRef.current = false;
+          setDraftError('Não foi possível restaurar o rascunho salvo neste aparelho. Se havia um documento em montagem, ele pode não ter sido recuperado.');
+        }
+      } finally {
+        if (!cancelled) {
+          draftBaselineRef.current = initialSheetsRef.current;
+          setDraftHydrated(true);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Autosave the draft on every change (empty sheets delete the draft, which
+  // is what "Limpar e Novo Documento" and removing the last photo rely on).
+  useEffect(() => {
+    if (!draftHydrated) return;
+    if (sheets === draftBaselineRef.current) return;
+    const snapshot = sheets;
+    draftBaselineRef.current = snapshot;
+    draftSaveChainRef.current = draftSaveChainRef.current
+      .catch(() => undefined)
+      .then(() => idbDraftSave(snapshot))
+      .then(() => {
+        // A successful save clears only save errors, not the restore warning.
+        if (draftErrorIsSaveRef.current) {
+          draftErrorIsSaveRef.current = false;
+          setDraftError(null);
+        }
+      })
+      .catch(e => {
+        console.error('Erro ao salvar o rascunho (IndexedDB):', e);
+        draftErrorIsSaveRef.current = true;
+        setDraftError('Não foi possível salvar o rascunho neste aparelho (armazenamento cheio ou indisponível). O documento continua na tela, mas pode se perder ao fechar o aplicativo — gere o PDF ou libere espaço no aparelho.');
+      });
+  }, [sheets, draftHydrated]);
 
   const appendPhotosToSheets = useCallback((newPhotos: string[], targetSheetId: string | null) => {
     if (newPhotos.length === 0) return;
@@ -675,7 +824,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
         await navigator.share({
           files: [file],
           title: finalName,
-          text: 'PDF gerado via Aplicações Ambientais'
+          text: 'PDF gerado via Aplicações BPA'
         });
       } catch (err) {
         console.error('Share failed', err);
@@ -707,11 +856,24 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
     ? sheets.findIndex(s => s.id === selectedPhotoLoc.sheetId) + 1
     : 0;
 
+  const draftErrorElement = draftError ? (
+    <div role="alert" className="bg-red-950/95 text-white border border-red-500 px-4 py-3 rounded-2xl shadow-2xl flex items-start gap-3">
+      <p className="text-xs font-bold leading-snug flex-1">{draftError}</p>
+      <button
+        onClick={() => setDraftError(null)}
+        className="p-1 bg-white/10 hover:bg-white/20 rounded-full shrink-0 cursor-pointer"
+        title="Fechar aviso"
+      >
+        <X size={14} />
+      </button>
+    </div>
+  ) : null;
+
   const cropModalElement = cropTarget ? (
     <div className="fixed inset-0 z-[140] bg-black/95 flex flex-col p-4 sm:p-6 select-none text-white">
       <div className="flex items-center justify-between mb-3">
         <div className="flex items-center gap-2">
-          <Crop className="w-4 h-4 text-blue-400" />
+          <Crop className="w-4 h-4 text-sky-700" />
           <span className="text-xs font-mono font-black tracking-wider text-white uppercase">
             Ajustar Corte da Imagem
           </span>
@@ -719,14 +881,14 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
         <button
           type="button"
           onClick={() => setCropTarget(null)}
-          className="p-2 bg-zinc-800 hover:bg-zinc-700 border border-zinc-600 text-white rounded-lg cursor-pointer transition-colors"
+          className="p-2 bg-military-800 hover:bg-military-850 border border-military-750 text-military-300 rounded-lg cursor-pointer transition-colors"
           title="Fechar corte"
         >
           <X size={20} />
         </button>
       </div>
 
-      <p className="text-[11px] font-mono text-zinc-300 text-center mb-3">
+      <p className="text-[11px] font-mono text-military-400 text-center mb-3">
         Arraste as bordas ou cantos para selecionar a área desejada
       </p>
 
@@ -769,7 +931,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
               width: `${cropBox.w * 100}%`,
               height: `${cropBox.h * 100}%`,
             }}
-            className="absolute border-2 border-blue-400 cursor-move touch-none"
+            className="absolute border-2 border-sky-500 cursor-move touch-none"
           >
             {/* Rule-of-thirds guide lines */}
             <div className="absolute inset-0 pointer-events-none">
@@ -864,21 +1026,21 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
           <button
             type="button"
             onClick={() => rotateCropTarget('left')}
-            className="py-2.5 bg-zinc-800 hover:bg-zinc-700 text-white rounded-xl font-black text-[10px] border border-zinc-600 flex items-center justify-center gap-1.5 cursor-pointer"
+            className="py-2.5 bg-military-800 hover:bg-military-850 text-military-300 rounded-xl font-black text-[10px] border border-military-750 flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <RotateCcw size={14} /> GIRAR ESQ
           </button>
           <button
             type="button"
             onClick={() => rotateCropTarget('right')}
-            className="py-2.5 bg-zinc-800 hover:bg-zinc-700 text-white rounded-xl font-black text-[10px] border border-zinc-600 flex items-center justify-center gap-1.5 cursor-pointer"
+            className="py-2.5 bg-military-800 hover:bg-military-850 text-military-300 rounded-xl font-black text-[10px] border border-military-750 flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <RotateCw size={14} /> GIRAR DIR
           </button>
           <button
             type="button"
             onClick={() => setCropBox({ x: 0, y: 0, w: 1, h: 1 })}
-            className="py-2.5 bg-zinc-800 hover:bg-zinc-700 text-white rounded-xl font-black text-[10px] border border-zinc-600 flex items-center justify-center gap-1.5 cursor-pointer"
+            className="py-2.5 bg-military-800 hover:bg-military-850 text-military-300 rounded-xl font-black text-[10px] border border-military-750 flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <Maximize size={14} /> INTEIRA
           </button>
@@ -888,14 +1050,14 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
           <button
             type="button"
             onClick={() => setCropTarget(null)}
-            className="py-3 bg-zinc-800 hover:bg-zinc-700 border border-zinc-600 text-zinc-200 font-bold rounded-xl text-xs uppercase cursor-pointer"
+            className="py-3 bg-military-800 hover:bg-military-850 border border-military-750 text-military-100 font-bold rounded-xl text-xs uppercase cursor-pointer"
           >
             Cancelar
           </button>
           <button
             type="button"
             onClick={handleApplyCrop}
-            className="py-3 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-xl text-xs uppercase flex items-center justify-center gap-1.5 shadow-lg cursor-pointer"
+            className="py-3 bg-[#14707f] hover:bg-[#123c4d] text-white font-black rounded-xl text-xs uppercase flex items-center justify-center gap-1.5 shadow-lg cursor-pointer"
           >
             <Check size={16} /> Aplicar Corte
           </button>
@@ -979,10 +1141,10 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
 
   if (mode === 'review') {
     return (
-      <div className="fixed inset-0 z-[100] bg-zinc-950 flex flex-col p-6 text-white">
-        <h2 className="text-xl font-bold mb-4 uppercase tracking-tight text-center text-white">Conferir Foto</h2>
+      <div className="fixed inset-0 z-[100] bg-military-900 flex flex-col p-6 text-military-100">
+        <h2 className="text-xl font-bold mb-4 uppercase tracking-tight text-center text-military-300">Conferir Foto</h2>
 
-        <div className="flex-1 bg-zinc-900 rounded-3xl overflow-hidden shadow-2xl relative border border-zinc-700 flex items-center justify-center">
+        <div className="flex-1 bg-military-850 rounded-3xl overflow-hidden shadow-2xl relative border border-military-750 flex items-center justify-center">
           <img src={currentPhoto!} className="max-w-full max-h-full object-contain" alt="Review" />
         </div>
 
@@ -990,21 +1152,21 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
         <div className="grid grid-cols-3 gap-2.5 mt-5 mb-2 max-w-md mx-auto w-full">
           <button
             onClick={() => rotateImage('left')}
-            className="flex items-center justify-center gap-1.5 px-3 py-3.5 bg-zinc-800 hover:bg-zinc-700 text-white rounded-xl font-black text-[11px] active:scale-95 transition-all cursor-pointer shadow-md border border-zinc-600"
+            className="flex items-center justify-center gap-1.5 px-3 py-3.5 bg-military-800 hover:bg-military-850 text-military-300 rounded-xl font-black text-[11px] active:scale-95 transition-all cursor-pointer shadow-md border border-military-750"
             title="Girar para Esquerda"
           >
             <RotateCcw size={15} /> GIRAR ESQ
           </button>
           <button
             onClick={() => rotateImage('right')}
-            className="flex items-center justify-center gap-1.5 px-3 py-3.5 bg-zinc-800 hover:bg-zinc-700 text-white rounded-xl font-black text-[11px] active:scale-95 transition-all cursor-pointer shadow-md border border-zinc-600"
+            className="flex items-center justify-center gap-1.5 px-3 py-3.5 bg-military-800 hover:bg-military-850 text-military-300 rounded-xl font-black text-[11px] active:scale-95 transition-all cursor-pointer shadow-md border border-military-750"
             title="Girar para Direita"
           >
             <RotateCw size={15} /> GIRAR DIR
           </button>
           <button
             onClick={openCropForReview}
-            className="flex items-center justify-center gap-1.5 px-3 py-3.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-black text-[11px] active:scale-95 transition-all cursor-pointer shadow-md border border-blue-400"
+            className="flex items-center justify-center gap-1.5 px-3 py-3.5 bg-[#14707f] hover:bg-[#123c4d] text-white rounded-xl font-black text-[11px] active:scale-95 transition-all cursor-pointer shadow-md border border-sky-500"
             title="Cortar Imagem"
           >
             <Crop size={15} /> CORTAR
@@ -1035,27 +1197,28 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
 
   if (mode === 'pdf') {
     return (
-      <div className="fixed inset-0 z-[100] bg-zinc-950 flex flex-col p-5 sm:p-6 overflow-hidden text-white">
+      <div className="fixed inset-0 z-[100] bg-military-900 flex flex-col p-5 sm:p-6 overflow-hidden text-military-100">
+        {draftErrorElement && <div className="mb-3">{draftErrorElement}</div>}
         <div className="flex items-center justify-between mb-3">
-          <h2 className="text-lg sm:text-xl font-black uppercase tracking-tight text-white">PDF GERADO</h2>
+          <h2 className="text-lg sm:text-xl font-black uppercase tracking-tight text-military-300">PDF GERADO</h2>
           <button
             onClick={() => setMode('selection')}
-            className="p-2 bg-zinc-800 border border-zinc-700 rounded-lg cursor-pointer hover:bg-zinc-700 text-white"
+            className="p-2 bg-military-800 border border-military-750 rounded-lg cursor-pointer hover:bg-military-850 text-military-300"
             title="Voltar para edição"
           >
             <X size={22} />
           </button>
         </div>
 
-        <div className="flex-1 bg-white rounded-2xl shadow-2xl overflow-hidden relative border border-zinc-700 min-h-0">
+        <div className="flex-1 bg-white rounded-2xl shadow-2xl overflow-hidden relative border border-military-750 min-h-0">
           <iframe src={generatedPdfUrl!} className="w-full h-full border-none" title="PDF Preview" />
         </div>
 
         <div className="pt-4 pb-2 flex flex-col gap-3">
           {/* Rename generated PDF input */}
-          <div className="bg-zinc-900 border border-zinc-700 rounded-xl p-2.5">
-            <label className="flex items-center gap-1.5 text-[10px] font-mono font-bold uppercase tracking-wider text-zinc-300 mb-1.5">
-              <Pencil size={12} className="text-blue-400" />
+          <div className="bg-military-850 border border-military-750 rounded-xl p-2.5">
+            <label className="flex items-center gap-1.5 text-[10px] font-mono font-bold uppercase tracking-wider text-military-400 mb-1.5">
+              <Pencil size={12} className="text-sky-700" />
               <span>Renomear arquivo para salvar / baixar</span>
             </label>
             <div className="flex items-center gap-2">
@@ -1064,9 +1227,9 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
                 value={pdfFileName}
                 onChange={e => setPdfFileName(e.target.value)}
                 placeholder="Nome do arquivo PDF..."
-                className="flex-1 min-w-0 bg-zinc-950 border border-zinc-600 focus:border-blue-500 rounded-lg px-3 py-2 text-xs font-mono font-bold text-white outline-none"
+                className="flex-1 min-w-0 bg-military-800 border border-military-750 focus:border-emerald-500 rounded-lg px-3 py-2 text-xs font-mono font-bold text-military-100 outline-none"
               />
-              <span className="px-2.5 py-2 rounded-lg bg-zinc-800 border border-zinc-700 font-mono text-xs font-black text-zinc-300 shrink-0">
+              <span className="px-2.5 py-2 rounded-lg bg-military-800 border border-military-750 font-mono text-xs font-black text-military-400 shrink-0">
                 .pdf
               </span>
             </div>
@@ -1083,7 +1246,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
 
             <button
               onClick={handleDownload}
-              className="bg-blue-600 hover:bg-blue-700 text-white p-3.5 rounded-xl font-black flex items-center justify-center gap-2 shadow-lg text-xs uppercase cursor-pointer active:scale-95 transition-all"
+              className="bg-[#14707f] hover:bg-[#123c4d] text-white p-3.5 rounded-xl font-black flex items-center justify-center gap-2 shadow-lg text-xs uppercase cursor-pointer active:scale-95 transition-all"
               title="Baixar arquivo PDF no dispositivo"
             >
               <Download size={18} /> Baixar PDF
@@ -1092,11 +1255,13 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
 
           <button
             onClick={() => {
+              // Empty sheets delete the saved draft in the autosave effect.
+              draftClearedRef.current = true;
               setSheets([]);
               setPdfFileName(getDefaultPdfName());
               setMode('selection');
             }}
-            className="text-zinc-300 hover:text-white text-xs font-bold flex items-center justify-center gap-2 mt-1 cursor-pointer uppercase tracking-wider font-mono transition-colors"
+            className="text-military-400 hover:text-military-300 text-xs font-bold flex items-center justify-center gap-2 mt-1 cursor-pointer uppercase tracking-wider font-mono transition-colors"
           >
             <RotateCcw size={14} /> Limpar e Novo Documento
           </button>
@@ -1107,6 +1272,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
 
   return (
     <div className="space-y-6 pb-8">
+      {draftErrorElement}
       {/* Hidden input for adding photo into a specific 2nd slot */}
       <input
         type="file"
@@ -1222,7 +1388,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
                         onClick={() => handleSetSheetSlotCount(sheet.id, 1)}
                         className={`px-2.5 py-1 rounded-lg font-mono text-[10px] font-black uppercase transition-all cursor-pointer ${
                           sheet.slotCount === 1
-                            ? 'bg-blue-600 text-white shadow-xs'
+                            ? 'bg-[#14707f] text-white shadow-xs'
                             : 'text-military-200 hover:bg-military-850'
                         }`}
                       >
@@ -1233,7 +1399,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
                         onClick={() => handleSetSheetSlotCount(sheet.id, 2)}
                         className={`px-2.5 py-1 rounded-lg font-mono text-[10px] font-black uppercase transition-all cursor-pointer ${
                           sheet.slotCount === 2
-                            ? 'bg-blue-600 text-white shadow-xs'
+                            ? 'bg-[#14707f] text-white shadow-xs'
                             : 'text-military-200 hover:bg-military-850'
                         }`}
                       >
@@ -1264,7 +1430,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
                                 setPendingTargetSheetId(sheet.id);
                                 setMode('camera');
                               }}
-                              className="w-full py-2 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white font-mono text-[10px] font-bold uppercase flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+                              className="w-full py-2 px-2.5 rounded-lg bg-[#14707f] hover:bg-[#123c4d] text-white font-mono text-[10px] font-bold uppercase flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
                             >
                               <Camera size={12} /> Câmera
                             </button>
@@ -1274,7 +1440,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
                                 slotTargetSheetRef.current = sheet.id;
                                 slotFileInputRef.current?.click();
                               }}
-                              className="w-full py-2 px-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-mono text-[10px] font-bold uppercase flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+                              className="w-full py-2 px-2.5 rounded-lg bg-[#14707f] hover:bg-[#123c4d] text-white font-mono text-[10px] font-bold uppercase flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
                             >
                               <Upload size={12} /> Galeria
                             </button>
@@ -1289,7 +1455,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
                         onClick={() => setSelectedPhotoLoc({ sheetId: sheet.id, photoIdx })}
                         className={`relative group ${
                           sheet.slotCount === 2 ? 'aspect-[3/4]' : 'aspect-[4/3] max-h-[280px] mx-auto w-full'
-                        } rounded-xl overflow-hidden border-2 border-military-700 shadow-md cursor-pointer hover:border-blue-500 transition-all bg-zinc-900`}
+                        } rounded-xl overflow-hidden border-2 border-military-700 shadow-md cursor-pointer hover:border-sky-600 transition-all bg-military-850`}
                       >
                         <img src={img} className="w-full h-full object-cover" alt={`Folha ${sheetIdx + 1} - Foto ${photoIdx + 1}`} />
 
@@ -1301,7 +1467,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
                               e.stopPropagation();
                               handleRotateSheetPhoto(sheet.id, photoIdx, 'left');
                             }}
-                            className="p-2 bg-zinc-900/95 hover:bg-black border border-white/40 text-white rounded-lg shadow-lg active:scale-90 transition-transform cursor-pointer"
+                            className="p-2 bg-military-300/95 hover:bg-black border border-white/40 text-white rounded-lg shadow-lg active:scale-90 transition-transform cursor-pointer"
                             title="Girar para Esquerda"
                           >
                             <RotateCcw size={14} strokeWidth={2.5} />
@@ -1312,7 +1478,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
                               e.stopPropagation();
                               handleRotateSheetPhoto(sheet.id, photoIdx, 'right');
                             }}
-                            className="p-2 bg-zinc-900/95 hover:bg-black border border-white/40 text-white rounded-lg shadow-lg active:scale-90 transition-transform cursor-pointer"
+                            className="p-2 bg-military-300/95 hover:bg-black border border-white/40 text-white rounded-lg shadow-lg active:scale-90 transition-transform cursor-pointer"
                             title="Girar para Direita"
                           >
                             <RotateCw size={14} strokeWidth={2.5} />
@@ -1323,7 +1489,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
                               e.stopPropagation();
                               openCropForSheetPhoto(sheet.id, photoIdx);
                             }}
-                            className="p-2 bg-blue-600 hover:bg-blue-700 border border-blue-300/70 text-white rounded-lg shadow-lg active:scale-90 transition-transform cursor-pointer"
+                            className="p-2 bg-[#14707f] hover:bg-[#123c4d] border border-blue-300/70 text-white rounded-lg shadow-lg active:scale-90 transition-transform cursor-pointer"
                             title="Cortar Imagem"
                           >
                             <Crop size={14} strokeWidth={2.5} />
@@ -1400,18 +1566,18 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
       {selectedPhotoLoc && selectedPhotoUrl && (
         <div className="fixed inset-0 z-[120] bg-black/95 flex flex-col p-6 text-white">
           <div className="flex items-center justify-between mb-4">
-            <span className="text-xs font-mono font-bold tracking-widest text-zinc-300 uppercase">
+            <span className="text-xs font-mono font-bold tracking-widest text-military-400 uppercase">
               Folha {selectedSheetNumber} — Foto {selectedPhotoLoc.photoIdx + 1}
             </span>
             <button
               onClick={() => setSelectedPhotoLoc(null)}
-              className="p-2 bg-zinc-800 hover:bg-zinc-700 border border-zinc-600 text-white rounded-lg cursor-pointer transition-colors"
+              className="p-2 bg-military-800 hover:bg-military-850 border border-military-750 text-military-300 rounded-lg cursor-pointer transition-colors"
             >
               <X size={20} />
             </button>
           </div>
 
-          <div className="flex-1 bg-zinc-900 rounded-3xl overflow-hidden shadow-2xl border border-zinc-700 flex items-center justify-center p-2">
+          <div className="flex-1 bg-military-850 rounded-3xl overflow-hidden shadow-2xl border border-military-750 flex items-center justify-center p-2">
             <img src={selectedPhotoUrl} className="max-w-full max-h-[65vh] object-contain rounded-xl" alt="Page Detail" />
           </div>
 
@@ -1420,7 +1586,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
             <div className="grid grid-cols-3 gap-2.5">
               <button
                 onClick={() => handleRotateSheetPhoto(selectedPhotoLoc.sheetId, selectedPhotoLoc.photoIdx, 'left')}
-                className="py-3 bg-zinc-800 hover:bg-zinc-700 text-white font-black rounded-xl flex flex-col items-center justify-center gap-1 border border-zinc-600 active:scale-95 transition-all text-[10px] cursor-pointer shadow-md"
+                className="py-3 bg-military-800 hover:bg-military-850 text-white font-black rounded-xl flex flex-col items-center justify-center gap-1 border border-military-750 active:scale-95 transition-all text-[10px] cursor-pointer shadow-md"
                 title="Girar para Esquerda"
               >
                 <RotateCcw size={16} />
@@ -1428,7 +1594,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
               </button>
               <button
                 onClick={() => handleRotateSheetPhoto(selectedPhotoLoc.sheetId, selectedPhotoLoc.photoIdx, 'right')}
-                className="py-3 bg-zinc-800 hover:bg-zinc-700 text-white font-black rounded-xl flex flex-col items-center justify-center gap-1 border border-zinc-600 active:scale-95 transition-all text-[10px] cursor-pointer shadow-md"
+                className="py-3 bg-military-800 hover:bg-military-850 text-white font-black rounded-xl flex flex-col items-center justify-center gap-1 border border-military-750 active:scale-95 transition-all text-[10px] cursor-pointer shadow-md"
                 title="Girar para Direita"
               >
                 <RotateCw size={16} />
@@ -1436,7 +1602,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
               </button>
               <button
                 onClick={() => openCropForSheetPhoto(selectedPhotoLoc.sheetId, selectedPhotoLoc.photoIdx)}
-                className="py-3 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-xl flex flex-col items-center justify-center gap-1 border border-blue-400 active:scale-95 transition-all text-[10px] cursor-pointer shadow-md"
+                className="py-3 bg-[#14707f] hover:bg-[#123c4d] text-white font-black rounded-xl flex flex-col items-center justify-center gap-1 border border-sky-500 active:scale-95 transition-all text-[10px] cursor-pointer shadow-md"
                 title="Cortar Imagem"
               >
                 <Crop size={16} />

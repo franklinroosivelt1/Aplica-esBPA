@@ -1,11 +1,8 @@
 {
-  "name": "Remix: Aplicações BPA",
-  "description": "Plataforma unificada para serviços de monitoramento, busca geoespacial de dados do CAR, fotos georreferenciadas, cubagem de madeiras, diário de bordo e conferidor de mandados.",
+  "name": "Aplicações BPA",
+  "description": "Aplicações BPA: foto georreferenciada, mapas georreferenciados, cubagem de madeiras, validação de DOF, busca de mandados, fotos em PDF e diário de bordo.",
   "requestFramePermissions": [
     "camera",
     "geolocation"
-  ],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]
 }

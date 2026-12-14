@@ -39,10 +39,10 @@ export const PWAInstallButton: React.FC = () => {
           </div>
           <div className="min-w-0">
             <h4 className="text-xs font-black uppercase text-military-100 tracking-wide">
-              Instalar Aplicativo Off-line
+              Instalar Aplicativo
             </h4>
             <p className="text-[11px] text-military-400 font-medium truncate">
-              Funciona 100% autônomo sem internet
+              Abrir como aplicativo neste aparelho
             </p>
           </div>
         </div>
@@ -74,7 +74,7 @@ export const PWAInstallButton: React.FC = () => {
             </div>
             <div className="min-w-0">
               <h4 className="text-xs font-black uppercase text-military-100 tracking-wide">
-                Instalar Aplicativo Off-line (iOS)
+                Instalar Aplicativo (iOS)
               </h4>
               <p className="text-[11px] text-military-400 font-medium truncate">
                 Adicione à Tela de Início do iPhone
@@ -156,10 +156,10 @@ export const PWAInstallButton: React.FC = () => {
           </div>
           <div className="min-w-0">
             <h4 className="text-xs font-black uppercase text-military-100 tracking-wide">
-              Instalar Aplicativo Off-line
+              Instalar Aplicativo
             </h4>
             <p className="text-[11px] text-military-400 font-medium truncate">
-              Funciona 100% autônomo sem internet
+              Abrir como aplicativo neste aparelho
             </p>
           </div>
         </div>
@@ -207,7 +207,7 @@ export const PWAInstallButton: React.FC = () => {
               <div className="flex items-start gap-3">
                 <span className="w-6 h-6 rounded-full bg-military-700 text-military-100 font-bold flex items-center justify-center shrink-0 text-[11px]">3</span>
                 <p>
-                  O aplicativo será instalado como app nativo e poderá ser aberto 100% off-line mesmo em modo avião.
+                  O aplicativo ficará instalado neste aparelho, com ícone na tela inicial, pronto para o uso em campo.
                 </p>
               </div>
             </div>
