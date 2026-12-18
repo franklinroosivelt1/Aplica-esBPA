@@ -54,6 +54,11 @@ import {
   isNativeApp, nativeTrackStart, nativeTrackPause, nativeTrackResume,
   nativeTrackStop, nativeTrackCancel, nativeTrackGetState,
 } from '../utils/native';
+import {
+  isIOS, shareOrDownloadFile, fileDeliveryMessage, fileAcceptFor,
+  VECTOR_FILE_ACCEPT, GEOPDF_FILE_ACCEPT, WakeLockController,
+  trackRecordingWarning, safeLocalStorageSet, geolocationErrorMessage,
+} from '../utils/iosCompat';
 import brandLogo from '../assets/images/batalhao_ambiental_logo_1779854041969.png';
 import { parseUploadedFile, SicarProperty, getPreloadedAcreBase, isDemonstrativeLayerName, displayLayerName } from '../utils/sicarEngine';
 import { getStoredLayers, getCustomOwners, saveCustomOwner, importCustomOwnersCsv } from '../utils/sicarStorage';
@@ -581,7 +586,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   // Save to LocalStorage whenever savedPoints change
   useEffect(() => {
-    localStorage.setItem('president_saved_points', JSON.stringify(savedPoints));
+    safeLocalStorageSet('president_saved_points', JSON.stringify(savedPoints));
   }, [savedPoints]);
 
   // Saved Distances List
@@ -595,7 +600,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   // Save to LocalStorage whenever savedDistances change
   useEffect(() => {
-    localStorage.setItem('president_saved_distances', JSON.stringify(savedDistances));
+    safeLocalStorageSet('president_saved_distances', JSON.stringify(savedDistances));
   }, [savedDistances]);
 
   // Saved Areas List
@@ -609,7 +614,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   // Save to LocalStorage whenever savedAreas change
   useEffect(() => {
-    localStorage.setItem('president_saved_areas', JSON.stringify(savedAreas));
+    safeLocalStorageSet('president_saved_areas', JSON.stringify(savedAreas));
   }, [savedAreas]);
 
   // Collapsible dropdown toggle states for Distance, Area, and Track in the Tab view
@@ -790,7 +795,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   // Synchronize active GPS recording states to localStorage for complete offline / background survival
   useEffect(() => {
-    localStorage.setItem('president_recording_active', isRecordingGpsTrack ? 'true' : 'false');
+    safeLocalStorageSet('president_recording_active', isRecordingGpsTrack ? 'true' : 'false');
     if (!isRecordingGpsTrack) {
       localStorage.removeItem('president_recording_paused');
       localStorage.removeItem('president_recording_paused_total');
@@ -805,40 +810,40 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   useEffect(() => {
     if (isRecordingGpsTrack) {
-      localStorage.setItem('president_recorded_points', JSON.stringify(recordedTrackPoints));
+      safeLocalStorageSet('president_recorded_points', JSON.stringify(recordedTrackPoints));
     }
   }, [recordedTrackPoints, isRecordingGpsTrack]);
 
   useEffect(() => {
     if (isRecordingGpsTrack) {
-      localStorage.setItem('president_recorded_distance', recordedTrackDistance.toString());
+      safeLocalStorageSet('president_recorded_distance', recordedTrackDistance.toString());
     }
   }, [recordedTrackDistance, isRecordingGpsTrack]);
 
   useEffect(() => {
     if (isRecordingGpsTrack) {
-      localStorage.setItem('president_recorded_elapsed_time', recordedTrackElapsedTime.toString());
+      safeLocalStorageSet('president_recorded_elapsed_time', recordedTrackElapsedTime.toString());
     }
   }, [recordedTrackElapsedTime, isRecordingGpsTrack]);
 
   useEffect(() => {
     if (isRecordingGpsTrack && recordedTrackStartTime !== null) {
-      localStorage.setItem('president_recorded_start_time', recordedTrackStartTime.toString());
+      safeLocalStorageSet('president_recorded_start_time', recordedTrackStartTime.toString());
     }
   }, [recordedTrackStartTime, isRecordingGpsTrack]);
 
   useEffect(() => {
     if (isRecordingGpsTrack) {
-      localStorage.setItem('president_recorded_track_name', trackName);
+      safeLocalStorageSet('president_recorded_track_name', trackName);
     }
   }, [trackName, isRecordingGpsTrack]);
 
   useEffect(() => {
     if (isRecordingGpsTrack) {
-      localStorage.setItem('president_recording_paused', isTrackPaused ? 'true' : 'false');
-      localStorage.setItem('president_recording_paused_total', trackPausedTotalMs.toString());
+      safeLocalStorageSet('president_recording_paused', isTrackPaused ? 'true' : 'false');
+      safeLocalStorageSet('president_recording_paused_total', trackPausedTotalMs.toString());
       if (trackPausedAt !== null) {
-        localStorage.setItem('president_recording_paused_at', trackPausedAt.toString());
+        safeLocalStorageSet('president_recording_paused_at', trackPausedAt.toString());
       } else {
         localStorage.removeItem('president_recording_paused_at');
       }
@@ -851,6 +856,22 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   // Refs for tracking interactive elements
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+
+  // Pinça no mapa é do mapa: gesturestart/gesturechange do Safari dariam
+  // zoom na página inteira. Prevenidos só no contêiner do mapa (o resto do
+  // aplicativo mantém o zoom de acessibilidade).
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const prevent = (e: Event) => e.preventDefault();
+    el.addEventListener('gesturestart', prevent);
+    el.addEventListener('gesturechange', prevent);
+    return () => {
+      el.removeEventListener('gesturestart', prevent);
+      el.removeEventListener('gesturechange', prevent);
+    };
+  }, []);
+
   const [dimensions, setDimensions] = useState({ width: 800, height: 600 });
   const isDragging = useRef(false);
   const dragStart = useRef({ x: 0, y: 0 });
@@ -935,15 +956,15 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   // Sync states with LocalStorage
   useEffect(() => {
-    localStorage.setItem('president_map_center', JSON.stringify(center));
+    safeLocalStorageSet('president_map_center', JSON.stringify(center));
   }, [center]);
 
   useEffect(() => {
-    localStorage.setItem('president_map_zoom', zoom.toString());
+    safeLocalStorageSet('president_map_zoom', zoom.toString());
   }, [zoom]);
 
   useEffect(() => {
-    localStorage.setItem('president_active_map_ids', JSON.stringify(activeMapIds));
+    safeLocalStorageSet('president_active_map_ids', JSON.stringify(activeMapIds));
   }, [activeMapIds]);
 
   // Reorder map layers for overlay sequence (higher index = rendered on top)
@@ -962,7 +983,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     newMaps.splice(targetIndex, 0, moved);
 
     setImportedMaps(newMaps);
-    localStorage.setItem('president_map_order', JSON.stringify(newMaps.map(m => m.id)));
+    safeLocalStorageSet('president_map_order', JSON.stringify(newMaps.map(m => m.id)));
     triggerRedraw();
     showTemporaryStatus(
       direction === 'up' || direction === 'top'
@@ -2878,16 +2899,19 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     const kmlFooter = `  </Document>\n</kml>`;
     const fullKml = kmlHeader + kmlBody + kmlFooter;
     
-    const blob = new Blob([fullKml], { type: 'application/vnd.google-earth.kml+xml' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `pontos_${Date.now()}.kml`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    showTemporaryStatus("Arquivo KML exportado com sucesso!");
+    const filename = `pontos_${Date.now()}.kml`;
+    void shareOrDownloadFile(
+      new Blob([fullKml], { type: 'application/vnd.google-earth.kml+xml' }),
+      filename,
+      { title: 'Pontos salvos', native: isNativeApp() },
+    ).then((outcome) => {
+      showTemporaryStatus(outcome === 'downloaded'
+        ? "Arquivo KML exportado com sucesso!"
+        : fileDeliveryMessage(outcome, filename));
+    }).catch((err) => {
+      console.error(err);
+      showTemporaryStatus("Erro ao exportar arquivo KML.");
+    });
   };
 
   const shareDistanceAsKml = (sd: SavedDistance) => {
@@ -2957,36 +2981,21 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   const triggerKmlShareOrDownload = async (kmlContent: string, filename: string, title: string) => {
     try {
-      const file = new File([kmlContent], filename, { type: 'application/vnd.google-earth.kml+xml' });
-      
-      if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
-        await navigator.share({
-          files: [file],
-          title: title,
-          text: `Compartilhando ${title} no formato KML`
-        });
-        showTemporaryStatus("Compartilhado com sucesso!");
-        return;
-      }
-    } catch (err: any) {
-      if (err.name !== 'AbortError') {
-        console.warn("navigator.share falhou, executando download fallback", err);
-      } else {
-        return;
-      }
-    }
-
-    try {
-      const blob = new Blob([kmlContent], { type: 'application/vnd.google-earth.kml+xml' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      showTemporaryStatus(`Arquivo ${filename} baixado (KML)!`);
+      const outcome = await shareOrDownloadFile(
+        new Blob([kmlContent], { type: 'application/vnd.google-earth.kml+xml' }),
+        filename,
+        {
+          title,
+          text: `Compartilhando ${title} no formato KML`,
+          preferShare: true,
+          native: isNativeApp(),
+        },
+      );
+      showTemporaryStatus(outcome === 'shared'
+        ? "Compartilhado com sucesso!"
+        : outcome === 'downloaded'
+          ? `Arquivo ${filename} baixado (KML)!`
+          : fileDeliveryMessage(outcome, filename));
     } catch (e) {
       console.error(e);
       showTemporaryStatus("Erro ao exportar arquivo KML.");
@@ -3191,8 +3200,13 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     showTemporaryStatus('Gravação cancelada.');
   };
 
-  // Keep-Alive background systems: Screen Wake Lock + Web Audio API + HTML5 Audio + Web Worker + MediaSession + Median.co Bridge
-  const wakeLockRef = useRef<any>(null);
+  // Tela acesa durante a gravação (web/iPhone) + keep-alive do navegador
+  // Android. No APK quem grava com a tela bloqueada é o serviço em primeiro
+  // plano: sem Wake Lock (a tela pode bloquear) e sem áudio de fundo.
+  // No iPhone o áudio/worker não mantém GPS em segundo plano no Safari e
+  // só gastaria bateria/interferiria no áudio: lá vale o Wake Lock + aviso.
+  const wakeLockRef = useRef<WakeLockController | null>(null);
+  if (!wakeLockRef.current) wakeLockRef.current = new WakeLockController();
   const audioContextRef = useRef<AudioContext | null>(null);
   const audioOscillatorRef = useRef<OscillatorNode | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -3207,15 +3221,18 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     async function startKeepAlive() {
       if (!isRecordingGpsTrack || isTrackPaused) return;
 
-      // 1. Request Screen Wake Lock
-      if ('wakeLock' in navigator) {
-        try {
-          wakeLockRef.current = await navigator.wakeLock.request('screen');
-          console.log("GPS Background: Screen Wake Lock ativo.");
-        } catch (err) {
-          console.warn("GPS Background: Wake Lock request error:", err);
-        }
-      }
+      // 1. Wake Lock: mantém a tela acesa gravando (libera ao
+      // pausar/parar/cancelar pelo stopKeepAlive; reacende ao voltar).
+      await wakeLockRef.current?.sync({
+        recording: isRecordingGpsTrack,
+        paused: isTrackPaused,
+        visible: document.visibilityState === 'visible',
+        native: isNativeApp(),
+      });
+
+      // Áudio/worker de fundo só no navegador Android: no iPhone não
+      // mantém a gravação com a tela bloqueada e no APK é desnecessário.
+      if (isNativeApp() || isIOS()) return;
 
       // 2. Native wrapper support (Median.co / GoNative container)
       try {
@@ -3317,14 +3334,8 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     }
 
     function stopKeepAlive() {
-      // Release wake lock
-      if (wakeLockRef.current) {
-        wakeLockRef.current.release()
-          .then(() => {
-            wakeLockRef.current = null;
-          })
-          .catch((e: any) => console.warn("WakeLock release:", e?.message || e));
-      }
+      // Libera o Wake Lock (pausar/parar/cancelar/sair da tela).
+      void wakeLockRef.current?.release();
 
       // Release Median native screen keep
       try {
@@ -3387,14 +3398,14 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   useEffect(() => {
     const handleVisibility = async () => {
       if (document.visibilityState === 'visible' && isRecordingGpsTrack) {
-        if ('wakeLock' in navigator && !wakeLockRef.current) {
-          try {
-            wakeLockRef.current = await navigator.wakeLock.request('screen');
-            console.log("GPS Background: Wake Lock re-adquirido com sucesso");
-          } catch (err) {
-            console.warn("GPS Background: Falha ao re-adquirir Wake Lock:", err);
-          }
-        }
+        // Reacende o Wake Lock ao voltar à página — só gravando, sem
+        // pausa e fora do APK (pausado não segura a tela acesa).
+        await wakeLockRef.current?.sync({
+          recording: isRecordingGpsTrack,
+          paused: isTrackPaused,
+          visible: true,
+          native: isNativeApp(),
+        });
         // Query GPS hardware immediately upon phone unlock
         if (navigator.geolocation) {
           navigator.geolocation.getCurrentPosition(
@@ -3410,7 +3421,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [isRecordingGpsTrack]);
+  }, [isRecordingGpsTrack, isTrackPaused]);
 
   // Tempo da trilha (desconta pausas; imune à suspensão da tela)
   useEffect(() => {
@@ -3426,6 +3437,8 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   // Center map on target coordinate
   const centerOnGps = () => {
+    // Toque real do usuário: momento válido para pedir a bússola no iOS.
+    requestCompassPermission();
     showTemporaryStatus("Buscando localização real do smartphone...");
 
     if (!navigator.geolocation) {
@@ -3457,10 +3470,8 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         setCenter({ lat: gpsCoords.lat, lng: gpsCoords.lng });
         setZoom(14);
         showTemporaryStatus("Centralizado na última posição GPS obtida.");
-      } else if (err?.code === 1) {
-        showTemporaryStatus("Permissão de localização negada. Autorize o acesso ao GPS.");
       } else {
-        showTemporaryStatus("Sinal de GPS indisponível no momento. Verifique o GPS do aparelho.");
+        showTemporaryStatus(geolocationErrorMessage(err));
       }
     };
 
@@ -3517,25 +3528,22 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       : '';
     const shareText = `Aplicações BPA - Mapa Georreferenciado\n\nNome: ${map.name}\nCoordenada Top-Left: ${map.topLeft.lat}, ${map.topLeft.lng}\nCoordenada Bottom-Right: ${map.bottomRight.lat}, ${map.bottomRight.lng}${manualWarning}\n\nAbra no aplicativo para navegar georreferenciado!`;
     
+    const filename = `${map.name.replace(/\s+/g, '_')}_georef.json`;
     try {
-      if (navigator.share) {
-        await navigator.share({
-          title: `Aplicações BPA - ${map.name}`,
-          text: shareText
-        });
-        showTemporaryStatus("Opções de compartilhamento abertas!");
-      } else {
-        // Fallback: download as JSON backup file (.json) that can be imported to another device
-        const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(map, null, 2));
-        const downloadAnchor = document.createElement('a');
-        downloadAnchor.setAttribute("href", dataStr);
-        downloadAnchor.setAttribute("download", `${map.name.replace(/\s+/g, '_')}_georef.json`);
-        document.body.appendChild(downloadAnchor);
-        downloadAnchor.click();
-        downloadAnchor.remove();
-        
-        navigator.clipboard.writeText(shareText);
+      // Arquivo JSON importável em outro aparelho + texto com o aviso.
+      // No iPhone é a folha de compartilhar; no Android/APK, download.
+      const outcome = await shareOrDownloadFile(
+        new Blob([JSON.stringify(map, null, 2)], { type: 'application/json;charset=utf-8' }),
+        filename,
+        { title: `Aplicações BPA - ${map.name}`, text: shareText, preferShare: true, native: isNativeApp() },
+      );
+      if (outcome === 'downloaded') {
+        try { await navigator.clipboard.writeText(shareText); } catch { /* texto é bônus */ }
         showTemporaryStatus("Backup JSON baixado e texto de compartilhamento copiado para a área de transferência!");
+      } else {
+        showTemporaryStatus(outcome === 'shared'
+          ? "Opções de compartilhamento abertas!"
+          : fileDeliveryMessage(outcome, filename));
       }
     } catch (e) {
       console.error(e);
@@ -3547,6 +3555,13 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   const handlePdfUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const lowerName = file.name.toLowerCase();
+    if (!lowerName.endsWith('.pdf') && !lowerName.endsWith('.json')
+      && file.type !== 'application/pdf' && file.type !== 'application/json') {
+      showTemporaryStatus('Arquivo não aceito: insira um GeoPDF (.pdf) ou mapa compartilhado (.json).');
+      e.target.value = '';
+      return;
+    }
 
     if (file.name.toLowerCase().endsWith('.json')) {
       showTemporaryStatus("Importando mapa compartilhado...");
@@ -3792,7 +3807,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       const order = JSON.parse(localStorage.getItem('president_vector_order') || '[]') as string[];
       if (!order.includes(id)) {
         order.push(id);
-        localStorage.setItem('president_vector_order', JSON.stringify(order));
+        safeLocalStorageSet('president_vector_order', JSON.stringify(order));
       }
     } catch (e) {}
   };
@@ -4664,7 +4679,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     compactRuntimesRef.current.delete(id);
     try {
       const order = JSON.parse(localStorage.getItem('president_vector_order') || '[]') as string[];
-      localStorage.setItem('president_vector_order', JSON.stringify(order.filter(o => o !== id)));
+      safeLocalStorageSet('president_vector_order', JSON.stringify(order.filter(o => o !== id)));
     } catch (e) {}
     await refreshKmlLayersFromDb();
     showTemporaryStatus(`Camada vetorial "${displayLayerName(name)}" excluída.`);
@@ -4690,7 +4705,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     reordered.splice(target, 0, moved);
     setKmlLayers(reordered);
     try {
-      localStorage.setItem('president_vector_order', JSON.stringify(reordered.map(k => k.id)));
+      safeLocalStorageSet('president_vector_order', JSON.stringify(reordered.map(k => k.id)));
     } catch (e) {}
     triggerRedraw();
     showTemporaryStatus(
@@ -4846,7 +4861,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       `}} />
       
       {/* 1. COMPACT TOP-LEFT BACK CONTROL */}
-      <div className="absolute top-3 left-3 z-40 pointer-events-none">
+      <div className="absolute top-[calc(0.75rem+env(safe-area-inset-top,0px))] left-3 z-40 pointer-events-none">
         <button 
           onClick={onBack}
           className="pointer-events-auto h-9 px-2.5 bg-military-800/95 border border-military-700/80 rounded-xl hover:bg-military-700 hover:border-military-500 transition-all flex items-center gap-1.5 group backdrop-blur-md shadow-lg cursor-pointer"
@@ -4874,13 +4889,13 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           ref={canvasRef}
           width={dimensions.width}
           height={dimensions.height}
-          className="absolute inset-0 cursor-grab active:cursor-grabbing w-full h-full"
+          className="absolute inset-0 cursor-grab active:cursor-grabbing w-full h-full touch-none"
           id="pm-gis-canvas"
         />
 
         {/* Permanent warning seals (not inside any panel) */}
         {(hasActiveDemonstrativeLayer || hasActiveManualMap) && (
-          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 flex flex-col items-center gap-1 pointer-events-none max-w-[92vw]">
+          <div className="absolute top-[calc(0.75rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 z-40 flex flex-col items-center gap-1 pointer-events-none max-w-[92vw]">
             {hasActiveDemonstrativeLayer && (
               <div className="bg-amber-500/95 border border-amber-200 text-zinc-950 text-center rounded-lg px-3 py-1.5 shadow-2xl">
                 <div className="font-sans text-[11px] font-black uppercase tracking-wider leading-tight">⚠️ Base CAR DEMONSTRATIVA — NÃO OFICIAL</div>
@@ -5023,7 +5038,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         {/* Mini Copy Clipboard toast notification */}
         {copiedText && (
           <div 
-            className="absolute bottom-28 left-1/2 -translate-x-1/2 z-40 bg-[#14707f] font-mono text-xs font-semibold px-4 py-1.5 rounded-full shadow-lg text-white"
+            className="absolute bottom-[calc(7rem+env(safe-area-inset-bottom,0px))] left-1/2 -translate-x-1/2 z-40 bg-[#14707f] font-mono text-xs font-semibold px-4 py-1.5 rounded-full shadow-lg text-white"
             onMouseDown={e => e.stopPropagation()}
             onMouseUp={e => e.stopPropagation()}
             onTouchStart={e => e.stopPropagation()}
@@ -5145,7 +5160,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
             <React.Fragment>
               {/* 1. BALÃO COMPACTO NA PARTE SUPERIOR DA TELA: "Informações do CAR" */}
               <div 
-                className="absolute top-3 left-[98px] right-3 sm:left-1/2 sm:-translate-x-1/2 sm:right-auto sm:w-full sm:max-w-md z-40 pointer-events-auto select-none animate-fade-in"
+                className="absolute top-[calc(0.75rem+env(safe-area-inset-top,0px))] left-[98px] right-3 sm:left-1/2 sm:-translate-x-1/2 sm:right-auto sm:w-full sm:max-w-md z-40 pointer-events-auto select-none animate-fade-in"
                 id="car-top-info-balloon"
                 onMouseDown={e => e.stopPropagation()}
                 onMouseUp={e => e.stopPropagation()}
@@ -5342,7 +5357,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                   onTouchEnd={e => e.stopPropagation()}
                 >
                   <div 
-                    className="bg-military-900 border-2 border-military-600 rounded-2xl shadow-2xl w-full max-w-xl max-h-[88vh] flex flex-col text-military-100 overflow-hidden relative"
+                    className="bg-military-900 border-2 border-military-600 rounded-2xl shadow-2xl w-full max-w-xl max-h-[88dvh] flex flex-col text-military-100 overflow-hidden relative"
                     onClick={e => e.stopPropagation()}
                   >
                     {/* Header */}
@@ -5995,9 +6010,9 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                 {formatElapsedTime(recordedTrackElapsedTime)} • {formatDistance(recordedTrackDistance)} • {recordedTrackPoints.length} pts
               </span>
             </div>
-            {!isNativeApp() && (
+            {trackRecordingWarning({ native: isNativeApp(), ios: isIOS() }) && (
               <p className="text-[9px] text-military-400 font-bold">
-                No navegador, a gravação continua enquanto esta página estiver aberta. No aplicativo instalado, continua mesmo com a tela bloqueada.
+                {trackRecordingWarning({ native: isNativeApp(), ios: isIOS() })}
               </p>
             )}
             <div className="flex justify-center gap-2">
@@ -6563,7 +6578,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                       <span className="font-mono text-[11px] font-bold uppercase tracking-wider">Inserir Mapa (PDF / JSON)</span>
                       <input 
                         type="file" 
-                        accept=".pdf,application/pdf,.json" 
+                        accept={fileAcceptFor(isIOS(), GEOPDF_FILE_ACCEPT)} 
                         onChange={handlePdfUpload}
                         className="hidden" 
                       />
@@ -6831,9 +6846,10 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                       <span className="font-mono text-xs font-black uppercase tracking-wider text-white">
                         INSERIR CAMADA
                       </span>
-                      <input 
-                        type="file" 
+                      <input
+                        type="file"
                         multiple
+                        accept={fileAcceptFor(isIOS(), VECTOR_FILE_ACCEPT)}
                         disabled={isProcessingVectorFile}
                         onChange={handleVectorFileUpload}
                         className="hidden" 
@@ -7658,6 +7674,12 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                             />
                           </div>
 
+                          {trackRecordingWarning({ native: isNativeApp(), ios: isIOS() }) && (
+                            <p className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-300 rounded-lg px-2.5 py-2 leading-snug">
+                              {trackRecordingWarning({ native: isNativeApp(), ios: isIOS() })}
+                            </p>
+                          )}
+
                           {/* Start Button */}
                           <button
                             onClick={() => {
@@ -8250,9 +8272,13 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                       <span className="relative inline-flex rounded-full h-2 w-2 bg-red-500"></span>
                     </span>
                     <div className="flex flex-col leading-tight">
-                      <span className="font-sans text-[10px] font-black uppercase tracking-wider">GRAVAÇÃO CONTÍNUA EM SEGUNDO PLANO</span>
+                      <span className="font-sans text-[10px] font-black uppercase tracking-wider">
+                        {isNativeApp() ? 'GRAVAÇÃO CONTÍNUA EM SEGUNDO PLANO' : 'GRAVAÇÃO DE TRILHA ATIVA'}
+                      </span>
                       <span className="font-mono text-[8px] text-red-500/80">
-                        Thread segura contra suspensão (Keep-Alive de áudio & Wake Lock ativo)
+                        {isNativeApp()
+                          ? 'Continua mesmo com a tela bloqueada'
+                          : 'Mantenha o aplicativo aberto e a tela acesa'}
                       </span>
                     </div>
                   </div>
@@ -8314,10 +8340,14 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                   <div className="border border-emerald-900/40 bg-emerald-950/20 rounded-xl p-3">
                     <div className="flex items-center gap-2 mb-1">
                       <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                      <span className="font-mono text-[9px] font-black uppercase text-emerald-400 tracking-wider">RASTREAMENTO PERSISTENTE ATIVO</span>
+                      <span className="font-mono text-[9px] font-black uppercase text-emerald-400 tracking-wider">
+                        {isNativeApp() ? 'RASTREAMENTO PERSISTENTE ATIVO' : 'GRAVAÇÃO COM A TELA ACESA'}
+                      </span>
                     </div>
                     <p className="font-sans text-[9px] text-military-300 leading-normal">
-                      Você pode desligar a tela ou bloquear o smartphone. O aplicativo mantém o rastreamento GPS ativo em segundo plano com oscilador contínuo de áudio, Worker dedicado e filtro inteligente contra saltos anômalos de antenas celulares.
+                      {isNativeApp()
+                        ? 'Você pode desligar a tela ou bloquear o smartphone: a gravação continua em segundo plano, com filtro contra saltos anômalos de GPS.'
+                        : trackRecordingWarning({ native: false, ios: isIOS() })}
                     </p>
                   </div>
 
@@ -8374,6 +8404,12 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                       </div>
                     </div>
                   </div>
+
+                  {trackRecordingWarning({ native: isNativeApp(), ios: isIOS() }) && (
+                    <p className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-300 rounded-lg px-2.5 py-2 leading-snug">
+                      {trackRecordingWarning({ native: isNativeApp(), ios: isIOS() })}
+                    </p>
+                  )}
 
                   {/* Start Button */}
                   <button

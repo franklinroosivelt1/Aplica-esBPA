@@ -9,6 +9,8 @@ import {
   maskMeasureInput,
   buildCubagemCsv,
 } from '../utils/cubagem';
+import { isNativeApp } from '../utils/native';
+import { shareOrDownloadFile, fileDeliveryMessage, storageErrorMessage } from '../utils/iosCompat';
 
 interface WoodEntry {
   id: string;
@@ -108,7 +110,7 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
       setSaveError(null);
     } catch (e) {
       console.warn("localStorage setItem failed:", e);
-      setSaveError('Não foi possível salvar os registros de cubagem neste aparelho (armazenamento cheio ou indisponível). Eles continuam na tela, mas podem se perder ao fechar o aplicativo. Libere espaço no aparelho e faça um novo lançamento para tentar salvar de novo.');
+      setSaveError(`${storageErrorMessage(e, 'os registros de cubagem')} Eles continuam na tela, mas podem se perder ao fechar o aplicativo. Faça um novo lançamento para tentar salvar de novo.`);
     }
   }, [entries]);
 
@@ -245,18 +247,22 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
   };
 
   // Exporta TODAS as medidas (toras e blocos) em CSV completo.
-  const handleExportMedidas = () => {
+  const handleExportMedidas = async () => {
     if (entries.length === 0) return;
     const csv = buildCubagemCsv(entries);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `cubagem-medidas-${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    const filename = `cubagem-medidas-${new Date().toISOString().slice(0, 10)}.csv`;
+    try {
+      // iPhone: folha de compartilhar (Salvar em Arquivos); Android/APK: download.
+      const outcome = await shareOrDownloadFile(
+        new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+        filename,
+        { title: filename, native: isNativeApp() },
+      );
+      if (outcome !== 'downloaded') setSaveError(fileDeliveryMessage(outcome, filename));
+    } catch (err) {
+      console.error('Falha ao exportar CSV:', err);
+      setSaveError('Não foi possível exportar o CSV de medidas. Tente de novo.');
+    }
   };
 
   // Group entries by date
@@ -280,7 +286,7 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
   };
 
   return (
-    <div className="flex flex-col space-y-6 pb-20 px-4 pt-4">
+    <div className="flex flex-col space-y-6 pb-[calc(5rem+env(safe-area-inset-bottom,0px))] px-4 pt-[calc(1rem+env(safe-area-inset-top,0px))]">
       {/* Header com botão Voltar */}
       <div className="flex items-center justify-between">
         <button 

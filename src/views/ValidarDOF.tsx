@@ -43,7 +43,7 @@ export default function ValidarDOF({ onBack, offlineMode }: ValidarDOFProps) {
   };
 
   return (
-    <div className="flex flex-col min-h-screen bg-military-900 px-4 py-5 font-sans pb-24 text-military-100">
+    <div className="flex flex-col min-h-dvh bg-military-900 px-4 pb-[calc(6rem+env(safe-area-inset-bottom,0px))] pt-[calc(1.25rem+env(safe-area-inset-top,0px))] font-sans text-military-100">
       <div className="max-w-md w-full mx-auto space-y-4">
         {/* Header bar back button */}
         <div className="flex items-center justify-between">

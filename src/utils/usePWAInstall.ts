@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { isIOSDevice, isStandaloneDisplay } from './iosCompat';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -13,15 +14,12 @@ export function usePWAInstall() {
   useEffect(() => {
     // Detect standalone mode (already installed as PWA or native APK)
     const isStandalone =
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone === true ||
+      isStandaloneDisplay() ||
       document.referrer.includes('android-app://');
     setIsInstalled(isStandalone);
 
-    // Detect iOS devices
-    const userAgent = window.navigator.userAgent.toLowerCase();
-    const isIOSDevice = /iphone|ipad|ipod/.test(userAgent);
-    setIsIOS(isIOSDevice);
+    // Detect iOS devices (inclui iPadOS que se anuncia como Macintosh)
+    setIsIOS(isIOSDevice());
 
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();

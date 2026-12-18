@@ -68,15 +68,15 @@ export const PWAInstallButton: React.FC = () => {
           id="pwa-install-banner-ios"
           className="w-full bg-military-800 border border-military-700 rounded-2xl p-3.5 flex items-center justify-between gap-3 shadow-md mt-2 mb-2"
         >
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
             <div className="w-10 h-10 rounded-xl bg-military-700 text-military-200 flex items-center justify-center shrink-0">
               <Smartphone className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <h4 className="text-xs font-black uppercase text-military-100 tracking-wide">
+              <h4 className="text-xs font-black uppercase text-military-100 tracking-wide leading-tight">
                 Instalar Aplicativo (iOS)
               </h4>
-              <p className="text-[11px] text-military-400 font-medium truncate">
+              <p className="text-[11px] text-military-400 font-medium leading-tight">
                 Adicione à Tela de Início do iPhone
               </p>
             </div>

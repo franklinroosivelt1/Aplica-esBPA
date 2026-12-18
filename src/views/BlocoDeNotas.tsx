@@ -26,6 +26,8 @@ import {
   formatBlocoNotaText,
   type BlocoNota,
 } from '../utils/blocoNotas';
+import { isNativeApp } from '../utils/native';
+import { shareOrDownloadFile, fileDeliveryMessage, storageErrorMessage } from '../utils/iosCompat';
 
 export type { BlocoNota };
 
@@ -80,22 +82,25 @@ export default function BlocoDeNotas({ onBack }: BlocoDeNotasProps) {
     } catch (e) {
       console.warn('Erro ao persistir notas:', e);
       setSaveError(
-        'Não foi possível salvar as anotações neste aparelho (armazenamento cheio ou indisponível). Elas continuam na tela, mas podem se perder ao fechar o aplicativo. Libere espaço e faça uma nova alteração para tentar salvar de novo.',
+        `${storageErrorMessage(e, 'as anotações')} Elas continuam na tela, mas podem se perder ao fechar o aplicativo. Faça uma nova alteração para tentar salvar de novo.`,
       );
     }
   }, [notes, corruptRaw]);
 
-  const handleDownloadCorruptCopy = () => {
+  const handleDownloadCorruptCopy = async () => {
     if (corruptRaw === null) return;
-    const url = URL.createObjectURL(new Blob([corruptRaw], { type: 'text/plain;charset=utf-8' }));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'bloco-de-notas-dado-ilegivel.txt';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
-    showToast('Cópia do dado ilegível baixada.');
+    const filename = 'bloco-de-notas-dado-ilegivel.txt';
+    try {
+      const outcome = await shareOrDownloadFile(
+        new Blob([corruptRaw], { type: 'text/plain;charset=utf-8' }),
+        filename,
+        { title: filename, native: isNativeApp() },
+      );
+      showToast(outcome === 'downloaded' ? 'Cópia do dado ilegível baixada.' : fileDeliveryMessage(outcome, filename));
+    } catch (err) {
+      console.error('Falha ao baixar cópia do dado ilegível:', err);
+      showToast('Não foi possível baixar a cópia. Tente de novo.');
+    }
   };
 
   const handleStartNewAfterCorrupt = () => {
@@ -247,7 +252,7 @@ export default function BlocoDeNotas({ onBack }: BlocoDeNotasProps) {
 
 
   return (
-    <div className="flex flex-col min-h-screen bg-military-900 text-military-100 font-sans pb-24" id="bloco-de-notas-view">
+    <div className="flex flex-col min-h-dvh bg-military-900 text-military-100 font-sans pb-[calc(6rem+env(safe-area-inset-bottom,0px))]" id="bloco-de-notas-view">
       {/* Toast Notification */}
       <AnimatePresence>
         {toastMessage && (
@@ -255,7 +260,7 @@ export default function BlocoDeNotas({ onBack }: BlocoDeNotasProps) {
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -20 }}
-            className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-military-300 text-white font-sans text-sm font-bold px-4 py-2.5 rounded-xl shadow-xl border border-military-200 flex items-center gap-2 max-w-[90vw]"
+            className="fixed top-[calc(1rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 z-50 bg-military-300 text-white font-sans text-sm font-bold px-4 py-2.5 rounded-xl shadow-xl border border-military-200 flex items-center gap-2 max-w-[90vw]"
           >
             <Check className="w-4 h-4 text-emerald-300 shrink-0" />
             <span>{toastMessage}</span>
@@ -264,7 +269,7 @@ export default function BlocoDeNotas({ onBack }: BlocoDeNotasProps) {
       </AnimatePresence>
 
       {/* Header Fixo */}
-      <header className="sticky top-0 z-40 bg-military-850/95 backdrop-blur-md border-b border-military-700/80 px-4 py-3.5 flex items-center justify-between shadow-sm">
+      <header className="sticky top-0 z-40 bg-military-850/95 backdrop-blur-md border-b border-military-700/80 px-4 pb-3.5 pt-[calc(0.875rem+env(safe-area-inset-top,0px))] flex items-center justify-between shadow-sm">
         <button 
           onClick={onBack}
           className="p-2 -ml-1 hover:bg-military-800 rounded-xl transition-colors flex items-center gap-1.5 text-military-300 active:scale-95 cursor-pointer border border-transparent hover:border-military-700"
@@ -507,7 +512,7 @@ export default function BlocoDeNotas({ onBack }: BlocoDeNotasProps) {
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 100 }}
               transition={{ duration: 0.2 }}
-              className="bg-white border border-military-700 w-full max-w-lg rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl flex flex-col max-h-[92vh] overflow-hidden text-black"
+              className="bg-white border border-military-700 w-full max-w-lg rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl flex flex-col max-h-[92dvh] overflow-hidden text-black"
               id="editor-modal"
             >
               {/* Topo do editor */}

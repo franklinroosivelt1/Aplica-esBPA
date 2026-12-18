@@ -34,3 +34,36 @@
     @apply bg-military-900 text-military-100 antialiased;
   }
 }
+
+/* --- Compatibilidade iPhone/Safari (PWA na Tela de Início) --- */
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body,
+#root {
+  min-height: 100vh;
+  min-height: -webkit-fill-available;
+  min-height: 100dvh;
+}
+
+/* Safari antigo sem dvh: volta para vh/fill-available em vez de quebrar. */
+@supports not (height: 100dvh) {
+  .h-dvh { height: 100vh; height: -webkit-fill-available; }
+  .min-h-dvh { min-height: 100vh; min-height: -webkit-fill-available; }
+  .h-\[100dvh\] { height: 100vh; height: -webkit-fill-available; }
+}
+
+/* O Safari dá zoom automático ao focar campo com fonte < 16px, o que
+   desloca a tela inteira. Só no iOS (webkit-touch-callout) os campos
+   sobem para 16px; Android/desktop mantêm o visual aprovado. */
+@supports (-webkit-touch-callout: none) {
+  input,
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+}

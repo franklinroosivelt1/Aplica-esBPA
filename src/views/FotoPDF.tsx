@@ -33,6 +33,10 @@ import {
   FOTO_PDF_JPEG_QUALITY,
   type FotoPdfOrientation,
 } from '../utils/fotoPdf';
+import { isNativeApp } from '../utils/native';
+import {
+  getCameraStream, cameraErrorMessage, shareOrDownloadFile, fileDeliveryMessage, isIOS,
+} from '../utils/iosCompat';
 
 interface FotoPDFProps {
   onBack: () => void;
@@ -289,6 +293,10 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
   const [zoom, setZoom] = useState(1);
   const [hasPermission, setHasPermission] = useState<boolean | null>(null);
   const [generatedPdfUrl, setGeneratedPdfUrl] = useState<string | null>(null);
+  // Blob guardado para compartilhar/baixar sem fetch (gesto preservado no Safari).
+  const generatedPdfBlobRef = useRef<Blob | null>(null);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [pdfDeliveryMsg, setPdfDeliveryMsg] = useState<string | null>(null);
   const [pdfFileName, setPdfFileName] = useState<string>(getDefaultPdfName);
   const [draftError, setDraftError] = useState<string | null>(null);
   // Saving only starts after the saved draft has been loaded, so the initial
@@ -507,17 +515,17 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
     if (mode === 'camera') {
       async function startCamera() {
         try {
-          const stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } }
-          });
+          const stream = await getCameraStream(1920, 1080);
           activeStream = stream;
           if (videoRef.current) {
             videoRef.current.srcObject = stream;
             videoRef.current.play().catch(err => console.error('Video play error:', err));
           }
           setHasPermission(true);
+          setCameraError(null);
         } catch (err) {
           console.error(err);
+          setCameraError(cameraErrorMessage(err));
           setHasPermission(false);
         }
       }
@@ -955,46 +963,37 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
       URL.revokeObjectURL(generatedPdfUrl);
     }
     const blob = pdf.output('blob');
+    generatedPdfBlobRef.current = blob;
     const url = URL.createObjectURL(blob);
     setGeneratedPdfUrl(url);
     setMode('pdf');
   };
 
-  const handleShare = async () => {
-    if (!generatedPdfUrl) return;
+  const deliverPdf = async (preferShare: boolean) => {
+    const blob = generatedPdfBlobRef.current;
+    if (!blob && !generatedPdfUrl) return;
     const finalName = sanitizePdfFileName(pdfFileName);
-    const response = await fetch(generatedPdfUrl);
-    const blob = await response.blob();
-    const file = new File([blob], finalName, { type: 'application/pdf' });
-
-    if (navigator.share) {
-      try {
-        await navigator.share({
-          files: [file],
-          title: finalName,
-          text: 'PDF gerado via Aplicações BPA'
-        });
-      } catch (err) {
-        console.error('Share failed', err);
-      }
-    } else {
-      const link = document.createElement('a');
-      link.href = generatedPdfUrl;
-      link.download = finalName;
-      link.click();
+    try {
+      const pdfBlob = blob ?? await (await fetch(generatedPdfUrl!)).blob();
+      const outcome = await shareOrDownloadFile(pdfBlob, finalName, {
+        title: finalName,
+        text: 'PDF gerado via Aplicações BPA',
+        preferShare,
+        native: isNativeApp(),
+      });
+      setPdfDeliveryMsg(
+        outcome === 'downloaded'
+          ? `PDF ${finalName} baixado.`
+          : fileDeliveryMessage(outcome, finalName),
+      );
+    } catch (err) {
+      console.error('Falha ao entregar PDF:', err);
+      setPdfDeliveryMsg('Não foi possível compartilhar/baixar o PDF. Tente de novo.');
     }
   };
 
-  const handleDownload = () => {
-    if (!generatedPdfUrl) return;
-    const finalName = sanitizePdfFileName(pdfFileName);
-    const link = document.createElement('a');
-    link.href = generatedPdfUrl;
-    link.download = finalName;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-  };
+  const handleShare = () => { void deliverPdf(true); };
+  const handleDownload = () => { void deliverPdf(false); };
 
   const totalPhotosCount = sheets.reduce((acc, s) => acc + s.photos.length, 0);
   const selectedPhotoUrl = selectedPhotoLoc
@@ -1050,7 +1049,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
             ref={cropImgRef}
             src={cropTarget.src}
             alt="Cortar foto"
-            className="block max-w-full max-h-[58vh] w-auto h-auto pointer-events-none rounded-lg"
+            className="block max-w-full max-h-[58dvh] w-auto h-auto pointer-events-none rounded-lg"
             draggable={false}
           />
 
@@ -1229,7 +1228,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
         />
 
         {/* Floating Back Button */}
-        <div className="absolute top-6 left-6 z-[110]">
+        <div className="absolute top-[calc(1.5rem+env(safe-area-inset-top,0px))] left-6 z-[110]">
           <button
             onClick={() => {
               setPendingTargetSheetId(null);
@@ -1247,7 +1246,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
 
         {hasPermission === false && (
           <div className="absolute inset-x-6 top-24 bg-red-950/90 border border-red-500 text-white p-4 rounded-2xl text-center text-xs font-mono">
-            Permissão de câmera negada ou indisponível. Use Importar Galeria.
+            {cameraError || 'Permissão de câmera negada ou indisponível.'} Use Importar Galeria.
           </div>
         )}
 
@@ -1273,7 +1272,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
         </div>
 
         {/* Capture Button */}
-        <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-[110]">
+        <div className="absolute bottom-[calc(1.5rem+env(safe-area-inset-bottom,0px))] left-1/2 -translate-x-1/2 z-[110]">
           <button
             onClick={handleTakePhoto}
             className="w-18 h-18 bg-white hover:bg-neutral-100 rounded-full p-1 shadow-2xl active:scale-90 transition-transform relative cursor-pointer"
@@ -1292,7 +1291,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
 
   if (mode === 'review') {
     return (
-      <div className="fixed inset-0 z-[100] bg-military-900 flex flex-col p-6 text-military-100">
+      <div className="fixed inset-0 z-[100] bg-military-900 flex flex-col px-6 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pt-[calc(1.5rem+env(safe-area-inset-top,0px))] text-military-100">
         <h2 className="text-xl font-bold mb-4 uppercase tracking-tight text-center text-military-300">Conferir Foto</h2>
 
         <div className="flex-1 bg-military-850 rounded-3xl overflow-hidden shadow-2xl relative border border-military-750 flex items-center justify-center">
@@ -1348,7 +1347,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
 
   if (mode === 'pdf') {
     return (
-      <div className="fixed inset-0 z-[100] bg-military-900 flex flex-col p-5 sm:p-6 overflow-hidden text-military-100">
+      <div className="fixed inset-0 z-[100] bg-military-900 flex flex-col px-5 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-[calc(1.25rem+env(safe-area-inset-top,0px))] sm:px-6 overflow-hidden text-military-100">
         {draftErrorElement && <div className="mb-3">{draftErrorElement}</div>}
         <div className="flex items-center justify-between mb-3">
           <h2 className="text-lg sm:text-xl font-black uppercase tracking-tight text-military-300">PDF GERADO</h2>
@@ -1364,6 +1363,14 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
         <div className="flex-1 bg-white rounded-2xl shadow-2xl overflow-hidden relative border border-military-750 min-h-0">
           <iframe src={generatedPdfUrl!} className="w-full h-full border-none" title="PDF Preview" />
         </div>
+        {isIOS() && (
+          <p className="text-[11px] font-bold text-military-400 mt-2 text-center">
+            No iPhone a prévia pode mostrar só a primeira página ou ficar em branco; o PDF está completo ao Compartilhar/Baixar.
+          </p>
+        )}
+        {pdfDeliveryMsg && (
+          <p role="status" className="text-[11px] font-bold text-emerald-700 mt-2 text-center">{pdfDeliveryMsg}</p>
+        )}
 
         <div className="pt-4 pb-2 flex flex-col gap-3">
           {/* Rename generated PDF input */}
@@ -1735,7 +1742,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
           </div>
 
           <div className="flex-1 bg-military-850 rounded-3xl overflow-hidden shadow-2xl border border-military-750 flex items-center justify-center p-2">
-            <img src={selectedPhotoUrl} className="max-w-full max-h-[65vh] object-contain rounded-xl" alt="Page Detail" />
+            <img src={selectedPhotoUrl} className="max-w-full max-h-[65dvh] object-contain rounded-xl" alt="Page Detail" />
           </div>
 
           {/* Controls: Orientação da folha, Girar Esq, Girar Dir, Cortar, Excluir, Concluir */}

@@ -38,7 +38,7 @@ export const OfflineIndicator: React.FC = () => {
     <div
       id="update-available-banner"
       role="alert"
-      className="fixed top-2 left-1/2 -translate-x-1/2 z-[500] w-[calc(100%-1rem)] max-w-md rounded-2xl bg-blue-700/95 backdrop-blur-md px-4 py-3 text-white shadow-2xl border border-sky-500/40"
+      className="fixed top-[calc(0.5rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 z-[500] w-[calc(100%-1rem)] max-w-md rounded-2xl bg-blue-700/95 backdrop-blur-md px-4 py-3 text-white shadow-2xl border border-sky-500/40"
     >
       <div className="flex items-start gap-3">
         <RefreshCw className={`w-4 h-4 text-sky-800 shrink-0 mt-0.5 ${updating ? 'animate-spin' : ''}`} />

@@ -70,7 +70,7 @@ export default function Home({ onNavigate, offlineMode }: HomeProps) {
   };
 
   return (
-    <div className="flex flex-col min-h-[90vh] justify-between pb-8 pt-1" id="home-container">
+    <div className="flex flex-col min-h-[90dvh] justify-between pb-8 pt-1" id="home-container">
       <div className="w-full space-y-3.5">
         <motion.div initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.2, ease: "easeOut" }}

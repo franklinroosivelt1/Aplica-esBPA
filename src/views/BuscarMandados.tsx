@@ -21,6 +21,11 @@ import {
   ExternalLink,
   ChevronLeft
 } from 'lucide-react';
+import { isNativeApp } from '../utils/native';
+import {
+  shareOrDownloadFile, fileDeliveryMessage, fileAcceptFor, PDF_FILE_ACCEPT,
+  isIOS, storageErrorMessage,
+} from '../utils/iosCompat';
 
 interface Mandado {
   id: string;
@@ -984,7 +989,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
     setDragOver(false);
     const files = e.dataTransfer.files;
     if (files && files.length > 0) {
-      const pdfs = Array.from(files).filter((file: File) => file.type === "application/pdf") as File[];
+      const pdfs = Array.from(files).filter((file: File) => file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) as File[];
       if (pdfs.length > 0) {
         handleMultipleCustomPdfUploads(pdfs);
       } else {
@@ -1098,7 +1103,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
       return true;
     } catch (err) {
       console.error('Falha ao salvar dados criptografados:', err);
-      showToast('Falha ao gravar no aparelho: a alteração pode não persistir ao reabrir o app. Os dados anteriores foram mantidos.');
+      showToast(`${storageErrorMessage(err, 'a alteração')} Ela pode não persistir ao reabrir o app.`);
       return false;
     }
   };
@@ -1196,12 +1201,21 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
       'uso. Deseja continuar?'
     );
     if (!confirmed) return;
-    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(mandados, null, 2));
-    const dlAnchorElem = document.createElement('a');
-    dlAnchorElem.setAttribute("href", dataStr);
-    dlAnchorElem.setAttribute("download", `mandados_SEM_CRIPTOGRAFIA_dados_pessoais_${Date.now()}.json`);
-    dlAnchorElem.click();
-    showToast("Arquivo exportado SEM criptografia. Proteja-o!");
+    const filename = `mandados_SEM_CRIPTOGRAFIA_dados_pessoais_${Date.now()}.json`;
+    // iPhone: folha de compartilhar (Salvar em Arquivos) — data: URI não
+    // baixa no Safari. O aviso de dados pessoais já foi confirmado acima.
+    void shareOrDownloadFile(
+      new Blob([JSON.stringify(mandados, null, 2)], { type: 'application/json;charset=utf-8' }),
+      filename,
+      { title: filename, native: isNativeApp() },
+    ).then((outcome) => {
+      showToast(outcome === 'cancelled'
+        ? 'Exportação cancelada. Nenhum arquivo foi gerado.'
+        : `Arquivo exportado SEM criptografia. Proteja-o! ${outcome === 'downloaded' ? '' : fileDeliveryMessage(outcome, filename)}`);
+    }).catch((err) => {
+      console.error('Falha ao exportar mandados:', err);
+      showToast('Não foi possível exportar o arquivo. Tente de novo.');
+    });
   };
 
   // Importação aceita o formato antigo (array JSON puro, inclusive arquivos
@@ -1386,7 +1400,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
   };
 
   return (
-    <div className="flex flex-col min-h-screen bg-military-900 px-4 py-5 font-sans pb-28 text-black">
+    <div className="flex flex-col min-h-dvh bg-military-900 px-4 pb-[calc(7rem+env(safe-area-inset-bottom,0px))] pt-[calc(1.25rem+env(safe-area-inset-top,0px))] font-sans text-black">
       {/* Toast Alert */}
       <AnimatePresence>
         {toastMsg && (
@@ -1502,7 +1516,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
         <input 
           id="bnmp-pdf-picker"
           type="file" 
-          accept=".pdf" 
+          accept={fileAcceptFor(isIOS(), PDF_FILE_ACCEPT)} 
           multiple
           className="hidden" 
           onChange={handleFileInputChange}

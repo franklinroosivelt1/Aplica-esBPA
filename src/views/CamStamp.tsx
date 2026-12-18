@@ -32,6 +32,10 @@ import { assessCameraHealth, gpsWarningDisplayReasons } from '../utils/camStampR
 import { isNativeApp, savePhotoToGallery } from '../utils/native';
 import { captureSaveOutcome, photoFilename, type PublicGalleryStatus } from '../utils/photoSave';
 import {
+  getCameraStream, cameraErrorMessage, shareOrDownloadFile, dataUrlToBlob,
+  fileDeliveryMessage, canShareFile, safeLocalStorageSet, geolocationErrorMessage,
+} from '../utils/iosCompat';
+import {
   CameraSettings,
   CoordFormat,
   InfoPosition,
@@ -268,7 +272,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
   // Persistence
   useEffect(() => {
     try {
-      localStorage.setItem('bpa_camera_settings', JSON.stringify(settings));
+      safeLocalStorageSet('bpa_camera_settings', JSON.stringify(settings));
     } catch (e) {
       console.warn("localStorage setItem failed:", e);
       setGalleryError('Não foi possível salvar os ajustes da câmera neste aparelho (armazenamento cheio ou indisponível).');
@@ -399,12 +403,9 @@ export default function CamStamp({ onBack }: CamStampProps) {
     // NotReadableError. O stream antigo já não serve para capturar.
     stopCurrentStream();
     try {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        throw Object.assign(new Error('getUserMedia indisponível'), { name: 'NotSupportedError' });
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } }
-      });
+      // Constraints só "ideal" (Safari rejeita exact) com fallback para
+      // qualquer câmera; HTTPS/permissão viram mensagem clara abaixo.
+      const stream = await getCameraStream(1280, 720);
       if (attempt !== cameraAttemptRef.current) {
         // Superseded by a retry or unmount while waiting: don't leak the stream.
         stream.getTracks().forEach(track => track.stop());
@@ -426,16 +427,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
     } catch (err) {
       if (attempt !== cameraAttemptRef.current) return;
       console.error("Camera error:", err);
-      const name = (err as { name?: string })?.name;
-      setCameraError(
-        name === 'NotAllowedError' || name === 'SecurityError'
-          ? 'A permissão da câmera foi negada. Libere o acesso à câmera nas configurações do navegador/aparelho e toque em Tentar novamente.'
-          : name === 'NotFoundError' || name === 'OverconstrainedError'
-            ? 'Nenhuma câmera foi encontrada neste aparelho.'
-            : name === 'NotReadableError'
-              ? 'A câmera está em uso por outro aplicativo ou não respondeu. Feche o outro aplicativo e toque em Tentar novamente.'
-              : 'Não foi possível abrir a câmera neste aparelho. Verifique a permissão e toque em Tentar novamente.'
-      );
+      setCameraError(cameraErrorMessage(err));
       setHasPermission(false);
     } finally {
       // Só a tentativa vigente limpa a trava; uma substituída não pode
@@ -688,7 +680,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
         console.warn("GPS indisponível ou permissão negada:", err?.message || err?.code || "erro");
         setGpsError(
           err?.code === 1
-            ? 'Permissão de localização negada — a foto sairá sem coordenada.'
+            ? `${geolocationErrorMessage(err)} A foto sairá sem coordenada.`
             : err?.code === 3
               ? 'GPS demorando para responder — aguardando sinal.'
               : 'GPS indisponível no momento — aguardando sinal.'
@@ -911,7 +903,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
             if (remaining.length === 0) {
               localStorage.removeItem(LEGACY_GALLERY_KEY);
             } else {
-              localStorage.setItem(LEGACY_GALLERY_KEY, JSON.stringify(remaining));
+              safeLocalStorageSet(LEGACY_GALLERY_KEY, JSON.stringify(remaining));
             }
           }
         }
@@ -965,29 +957,54 @@ export default function CamStamp({ onBack }: CamStampProps) {
 
   const handleSharePhoto = async (photoUrl: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    
-    // Try native share first
-    if (navigator.share) {
-      try {
-        const response = await fetch(photoUrl);
-        const blob = await response.blob();
-        const file = new File([blob], `FOTO_${Date.now()}.jpeg`, { type: 'image/jpeg' });
 
-        if (navigator.canShare && navigator.canShare({ files: [file] })) {
-          await navigator.share({
-            files: [file],
-            title: 'Foto Georreferenciada',
-            text: 'Compartilhado via Aplicações BPA'
-          });
-          return;
-        }
-      } catch (err) {
-        console.log('Compartilhamento nativo falhou, abrindo painel personalizado:', err);
+    // Folha nativa com o arquivo (iPhone: Salvar Imagem/Arquivos ou enviar).
+    // Blob montado de forma síncrona do dataURL para não perder o gesto do
+    // usuário no Safari (await antes do share pode gerar NotAllowedError).
+    try {
+      const blob = photoUrl.startsWith('data:')
+        ? dataUrlToBlob(photoUrl)
+        : await (await fetch(photoUrl)).blob();
+      const filename = `FOTO_${Date.now()}.jpeg`;
+      const file = new File([blob], filename, { type: 'image/jpeg' });
+      if (canShareFile(file) || isNativeApp()) {
+        const outcome = await shareOrDownloadFile(blob, filename, {
+          title: 'Foto Georreferenciada',
+          text: 'Compartilhado via Aplicações BPA',
+          preferShare: true,
+          native: isNativeApp(),
+        });
+        if (outcome !== 'shared') showToast(fileDeliveryMessage(outcome, filename), 4500);
+        return;
       }
+    } catch (err) {
+      console.log('Compartilhamento nativo falhou, abrindo painel personalizado:', err);
     }
-    
-    // Open the custom high-fidelity share drawer
+
+    // Sem Web Share de arquivos: painel próprio com Baixar/Abrir em nova guia.
     setSharingPhotoUrl(photoUrl);
+  };
+
+  // Baixar Foto: no iPhone vira folha de compartilhar (Salvar Imagem em
+  // Fotos / Salvar em Arquivos); Android/APK continua download de verdade.
+  const handleDownloadPhoto = async (photoUrl: string) => {
+    const filename = `FOTO_${Date.now()}.jpeg`;
+    try {
+      const blob = photoUrl.startsWith('data:')
+        ? dataUrlToBlob(photoUrl)
+        : await (await fetch(photoUrl)).blob();
+      const outcome = await shareOrDownloadFile(blob, filename, {
+        title: 'Foto Georreferenciada',
+        native: isNativeApp(),
+      });
+      showToast(
+        outcome === 'downloaded' ? 'Imagem baixada com sucesso!' : fileDeliveryMessage(outcome, filename),
+        4500,
+      );
+    } catch (err) {
+      console.error('Falha ao baixar foto:', err);
+      showToast('Não foi possível baixar a foto. Use Compartilhar para salvá-la.', 4500);
+    }
   };
 
   const renderOverlay = () => {
@@ -1029,7 +1046,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
   };
 
   return (
-    <div className="fixed inset-0 h-screen w-screen bg-black overflow-hidden">
+    <div className="fixed inset-0 h-dvh w-screen bg-black overflow-hidden">
       {/* Full Screen Camera */}
       <div ref={containerRef} className="absolute inset-0 touch-none">
           <>
@@ -1169,14 +1186,14 @@ export default function CamStamp({ onBack }: CamStampProps) {
       </div>
 
       {/* Título em pílula clara (Estilo 5) */}
-      <div className="absolute top-6 left-1/2 -translate-x-1/2 pointer-events-none z-[60]">
+      <div className="absolute top-[calc(1.5rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 pointer-events-none z-[60]">
         <span className="px-4 py-1.5 rounded-full bg-white/85 backdrop-blur-md border border-white/60 shadow-lg text-[11px] font-black uppercase tracking-widest text-[#123c4d]">
           Foto Georreferenciada
         </span>
       </div>
 
       {/* Floating Controls - Back Button */}
-      <div className="absolute top-6 left-6 pointer-events-none">
+      <div className="absolute top-[calc(1.5rem+env(safe-area-inset-top,0px))] left-6 pointer-events-none">
         <button 
           onClick={onBack}
           className="p-3 bg-black/40 backdrop-blur-md rounded-full text-white pointer-events-auto active:scale-95 transition-transform"
@@ -1186,7 +1203,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
       </div>
 
       {/* Floating Bottom Controls (Transparent, elements only) */}
-      <div className="absolute bottom-6 left-6 right-6 pointer-events-none flex items-center justify-between z-[60]">
+      <div className="absolute bottom-[calc(1.5rem+env(safe-area-inset-bottom,0px))] left-6 right-6 pointer-events-none flex items-center justify-between z-[60]">
         {/* Gallery Preview as a floating circular button */}
         <button 
           onClick={() => setShowGallery(true)}
@@ -1225,7 +1242,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
       {/* Gallery Modal */}
       {showGallery && (
         <div className="fixed inset-0 z-[200] bg-military-900 p-0 flex flex-col">
-          <header className="p-6 bg-military-900 border-b border-military-800 flex items-center justify-between">
+          <header className="px-6 pb-6 pt-[calc(1.5rem+env(safe-area-inset-top,0px))] bg-military-900 border-b border-military-800 flex items-center justify-between">
             <h2 className="text-xl font-bold uppercase tracking-tight flex items-center gap-2">
               <FolderOpen className="text-military-400" /> Galeria de Fotos
             </h2>
@@ -1274,11 +1291,11 @@ export default function CamStamp({ onBack }: CamStampProps) {
             <div className="fixed inset-0 z-[300] bg-black flex flex-col items-center justify-center p-4">
               <button 
                 onClick={() => setSelectedImage(null)}
-                className="absolute top-6 right-6 p-3 bg-white/10 backdrop-blur-md rounded-full text-white"
+                className="absolute top-[calc(1.5rem+env(safe-area-inset-top,0px))] right-6 p-3 bg-white/10 backdrop-blur-md rounded-full text-white"
               >
                 <X size={24} />
               </button>
-              <img src={selectedImage} className="max-w-full max-h-[80vh] rounded-xl shadow-2xl" alt="Foto ampliada" />
+              <img src={selectedImage} className="max-w-full max-h-[80dvh] rounded-xl shadow-2xl" alt="Foto ampliada" />
               <div className="mt-8 flex gap-4">
                 <button 
                   onClick={() => handleSharePhoto(selectedImage)}
@@ -1286,29 +1303,8 @@ export default function CamStamp({ onBack }: CamStampProps) {
                 >
                   <Share2 size={20} /> Compartilhar
                 </button>
-                <button 
-                  onClick={async () => {
-                    try {
-                      const response = await fetch(selectedImage);
-                      const blob = await response.blob();
-                      const objectUrl = URL.createObjectURL(blob);
-                      
-                      const link = document.createElement('a');
-                      link.download = `FOTO_${Date.now()}.jpeg`;
-                      link.href = objectUrl;
-                      document.body.appendChild(link);
-                      link.click();
-                      document.body.removeChild(link);
-                      
-                      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-                    } catch (e) {
-                      console.error("Gallery download fallback:", e);
-                      const link = document.createElement('a');
-                      link.download = `FOTO_${Date.now()}.jpeg`;
-                      link.href = selectedImage;
-                      link.click();
-                    }
-                  }}
+                <button
+                  onClick={() => { void handleDownloadPhoto(selectedImage); }}
                   className="px-6 py-3 bg-military-300 hover:bg-military-200 text-military-950 font-bold rounded-xl flex items-center gap-2 active:scale-95 transition-transform"
                 >
                   <Download size={20} /> Baixar Foto
@@ -1320,7 +1316,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
       )}
 
       {showSettings && (
-        <div className="fixed inset-0 z-[100] bg-military-900/95 backdrop-blur-md p-6 overflow-y-auto text-military-100">
+        <div className="fixed inset-0 z-[100] bg-military-900/95 backdrop-blur-md px-6 pb-6 pt-[calc(1.5rem+env(safe-area-inset-top,0px))] overflow-y-auto text-military-100">
           <div className="flex items-center justify-between mb-8">
             <div className="flex items-center gap-2">
               <SettingsIcon className="w-5 h-5 text-military-300" />
@@ -1425,7 +1421,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
             <button 
               onClick={() => {
                 try {
-                  localStorage.setItem('bpa_camera_settings', JSON.stringify(settings));
+                  safeLocalStorageSet('bpa_camera_settings', JSON.stringify(settings));
                 } catch (e) {
                   console.warn("localStorage setItem failed:", e);
                   setGalleryError('Não foi possível salvar os ajustes da câmera neste aparelho (armazenamento cheio ou indisponível).');
@@ -1447,7 +1443,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
           onClick={() => setSharingPhotoUrl(null)}
         >
           <div 
-            className="bg-military-800 border-t border-military-750 rounded-t-[2.5rem] w-full max-w-md p-6 pb-8 text-military-100 shadow-2xl transition-transform duration-300 transform translate-y-0"
+            className="bg-military-800 border-t border-military-750 rounded-t-[2.5rem] w-full max-w-md p-6 pb-[calc(2rem+env(safe-area-inset-bottom,0px))] text-military-100 shadow-2xl transition-transform duration-300 transform translate-y-0"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Pull tab handle */}
@@ -1554,30 +1550,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
 
               {/* Direct Download button */}
               <button
-                onClick={async () => {
-                  try {
-                    const response = await fetch(sharingPhotoUrl);
-                    const blob = await response.blob();
-                    const objectUrl = URL.createObjectURL(blob);
-                    
-                    const link = document.createElement('a');
-                    link.download = `FOTO_${Date.now()}.jpeg`;
-                    link.href = objectUrl;
-                    document.body.appendChild(link);
-                    link.click();
-                    document.body.removeChild(link);
-                    
-                    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-                    setToastMsg("Imagem baixada com sucesso!");
-                  } catch (err) {
-                    console.error(err);
-                    const link = document.createElement('a');
-                    link.download = `FOTO_${Date.now()}.jpeg`;
-                    link.href = sharingPhotoUrl;
-                    link.click();
-                    setToastMsg("Imagem baixada com sucesso!");
-                  }
-                }}
+                onClick={() => { void handleDownloadPhoto(sharingPhotoUrl); }}
                 className="w-full flex items-center gap-3 px-4 py-3 bg-military-900 hover:bg-military-850 text-military-100 rounded-2xl border border-military-750 text-sm font-bold active:scale-[0.98] transition-all"
               >
                 <Download size={16} className="text-emerald-400" />

@@ -130,9 +130,10 @@ test('recuperação libera o stream antigo antes de reacender, sem foto simulada
   const end = camStampSource.indexOf('const runCameraRecoveryCheck');
   const body = camStampSource.slice(start, end);
   const stopIndex = body.indexOf('stopCurrentStream();');
-  const gumIndex = body.indexOf('getUserMedia({');
-  assert.ok(stopIndex >= 0 && gumIndex > stopIndex, 'stream antigo liberado antes do getUserMedia');
-  assert.match(body, /facingMode: 'environment', width: \{ ideal: 1280 \}, height: \{ ideal: 720 \}/);
+  const gumIndex = body.indexOf('getCameraStream(1280, 720)');
+  assert.ok(stopIndex >= 0 && gumIndex > stopIndex, 'stream antigo liberado antes de reacender a câmera');
+  // Constraints ideais/fallback do Safari ficam em iosCompat (testados lá).
+  assert.match(body, /cameraErrorMessage\(err\)/);
   // Falha ao reacender cai na tela de câmera indisponível com retry.
   assert.match(camStampSource, /Câmera indisponível/);
   assert.match(camStampSource, /Tentar novamente/);
