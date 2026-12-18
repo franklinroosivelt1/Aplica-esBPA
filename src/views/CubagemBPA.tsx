@@ -1,11 +1,13 @@
 import { useState, useEffect, useRef } from 'react';
-import { ClipboardList, Plus, Trash2, ChevronLeft, LayoutGrid, Trees, Info, AlertTriangle, X } from 'lucide-react';
+import { ClipboardList, Plus, Trash2, ChevronLeft, LayoutGrid, Trees, Info, AlertTriangle, X, Download } from 'lucide-react';
 import {
   calculateBlocoVolume,
   calculateToraVolume,
   toraMeanDiameters,
   validateCubagemFields,
   volumeWithDiscount,
+  maskMeasureInput,
+  buildCubagemCsv,
 } from '../utils/cubagem';
 
 interface WoodEntry {
@@ -35,24 +37,30 @@ interface NumericFieldProps {
   onChange: (value: string) => void;
   error?: string;
   placeholder?: string;
+  /** Unidade exibida dentro do campo (m no comprimento, cm em D1–D4). */
+  unit: 'm' | 'cm';
 }
 
 // Campo de medida: texto com teclado decimal para aceitar vírgula
 // (type="number" rejeita vírgula em vários teclados/navegadores).
-function NumericField({ label, value, onChange, error, placeholder }: NumericFieldProps) {
+function NumericField({ label, value, onChange, error, placeholder, unit }: NumericFieldProps) {
   return (
     <div className="space-y-2">
       <label className="text-[10px] font-black text-military-400 uppercase tracking-[0.2em] px-1">{label}</label>
-      <input
-        type="text"
-        inputMode="decimal"
-        autoComplete="off"
-        value={value}
-        onChange={e => onChange(e.target.value)}
-        aria-invalid={Boolean(error)}
-        className={`w-full bg-military-900 border rounded-2xl px-5 py-4 text-military-100 focus:outline-none transition-colors font-mono ${error ? 'border-red-500 focus:border-red-500' : 'border-military-700 focus:border-military-500'}`}
-        placeholder={placeholder}
-      />
+      <div className="relative">
+        <input
+          type="text"
+          inputMode="decimal"
+          autoComplete="off"
+          value={value}
+          onChange={e => onChange(maskMeasureInput(e.target.value))}
+          aria-invalid={Boolean(error)}
+          aria-label={`${label}, em ${unit === 'm' ? 'metros' : 'centímetros'}`}
+          className={`w-full bg-military-900 border rounded-2xl pl-5 pr-14 py-4 text-military-100 focus:outline-none transition-colors font-mono ${error ? 'border-red-500 focus:border-red-500' : 'border-military-700 focus:border-military-500'}`}
+          placeholder={placeholder}
+        />
+        <span aria-hidden="true" className="absolute right-5 top-1/2 -translate-y-1/2 text-sm font-black text-military-400 select-none pointer-events-none">{unit}</span>
+      </div>
       {error && (
         <p role="alert" className="text-xs font-bold text-red-600 leading-snug px-1">{error}</p>
       )}
@@ -236,6 +244,21 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
     ));
   };
 
+  // Exporta TODAS as medidas (toras e blocos) em CSV completo.
+  const handleExportMedidas = () => {
+    if (entries.length === 0) return;
+    const csv = buildCubagemCsv(entries);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `cubagem-medidas-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+
   // Group entries by date
   const groupedEntries = filteredEntries.reduce((groups, entry) => {
     const date = new Date(entry.createdAt).toLocaleDateString('pt-BR');
@@ -271,7 +294,6 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
 
       <div className="text-center space-y-1 py-4">
         <h1 className="text-2xl font-black text-military-100 uppercase tracking-tighter">SISTEMA DE CUBAGEM</h1>
-        <p className="text-xs text-military-400 font-bold uppercase tracking-widest leading-none">Madeiras BPA</p>
       </div>
 
       {saveError && (
@@ -320,6 +342,7 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
           <>
             <NumericField
               label="Comprimento da Tora (m)"
+              unit="m"
               value={lengthTora}
               onChange={v => { setLengthTora(v); clearFieldError('length'); }}
               error={fieldErrors.length}
@@ -328,6 +351,7 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
             <div className="grid grid-cols-2 gap-4">
               <NumericField
                 label="D1 (Topo cm)"
+              unit="cm"
                 value={d1}
                 onChange={v => { setD1(v); clearFieldError('d1'); }}
                 error={fieldErrors.d1}
@@ -335,6 +359,7 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
               />
               <NumericField
                 label="D2 (Topo cm)"
+              unit="cm"
                 value={d2}
                 onChange={v => { setD2(v); clearFieldError('d2'); }}
                 error={fieldErrors.d2}
@@ -344,6 +369,7 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
             <div className="grid grid-cols-2 gap-4">
               <NumericField
                 label="D3 (Base cm)"
+              unit="cm"
                 value={d3}
                 onChange={v => { setD3(v); clearFieldError('d3'); }}
                 error={fieldErrors.d3}
@@ -351,6 +377,7 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
               />
               <NumericField
                 label="D4 (Base cm)"
+              unit="cm"
                 value={d4}
                 onChange={v => { setD4(v); clearFieldError('d4'); }}
                 error={fieldErrors.d4}
@@ -382,6 +409,7 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
           <>
             <NumericField
               label="Comprimento (m)"
+              unit="m"
               value={lengthBloco}
               onChange={v => { setLengthBloco(v); clearFieldError('length'); }}
               error={fieldErrors.length}
@@ -389,6 +417,7 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
             />
             <NumericField
               label="Largura (m)"
+              unit="m"
               value={widthBloco}
               onChange={v => { setWidthBloco(v); clearFieldError('width'); }}
               error={fieldErrors.width}
@@ -396,6 +425,7 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
             />
             <NumericField
               label="Altura (m)"
+              unit="m"
               value={heightBloco}
               onChange={v => { setHeightBloco(v); clearFieldError('height'); }}
               error={fieldErrors.height}
@@ -464,9 +494,17 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
       <div className="bg-military-800 rounded-3xl overflow-hidden border border-military-700 shadow-2xl">
         <div className="bg-military-700/30 px-6 py-4 flex items-center gap-2 border-b border-military-700">
            <ClipboardList className="w-4 h-4 text-military-400" />
-           <h2 className="text-[10px] font-black uppercase tracking-widest text-military-300">
+           <h2 className="text-[10px] font-black uppercase tracking-widest text-military-300 flex-1">
              Histórico {activeTab === 'tora' ? 'de Toras' : 'de Blocos (Madeira Serrada)'}
            </h2>
+           {entries.length > 0 && (
+             <button
+               onClick={handleExportMedidas}
+               className="flex items-center gap-1.5 px-3 py-2 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-black uppercase tracking-wider transition-all active:scale-95 cursor-pointer"
+             >
+               <Download size={13} /> Exportar Medidas
+             </button>
+           )}
         </div>
         <div className="max-h-[400px] overflow-y-auto">
           {filteredEntries.length === 0 ? (

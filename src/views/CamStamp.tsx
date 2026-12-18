@@ -21,7 +21,14 @@ import {
   Copy,
   ExternalLink
 } from 'lucide-react';
-import { assessGpsFix, decimalToDMS, decimalToUTM } from '../utils/coords';
+import {
+  assessGpsFix,
+  decimalToDMS,
+  decimalToUTM,
+  GPS_MAX_ACCURACY_METERS,
+  GPS_MAX_AGE_SECONDS,
+} from '../utils/coords';
+import { assessCameraHealth, gpsWarningDisplayReasons } from '../utils/camStampResume';
 import { isNativeApp, savePhotoToGallery } from '../utils/native';
 import { captureSaveOutcome, photoFilename, type PublicGalleryStatus } from '../utils/photoSave';
 import {
@@ -123,8 +130,8 @@ const sortGalleryNewestFirst = (photos: GalleryPhoto[]): GalleryPhoto[] =>
 
 export default function CamStamp({ onBack }: CamStampProps) {
   const [hasPermission, setHasPermission] = useState<boolean | null>(null);
-  // Posição com precisão (±m) e instante da leitura, para mostrar a idade
-  // do GPS e avisar antes de capturar com sinal velho/impreciso/ausente.
+  // Posição com precisão e instante da leitura: uso INTERNO (proteção de
+  // captura e carimbo na foto). Precisão/idade não são exibidas na tela.
   const [coords, setCoords] = useState<{ lat: number; lng: number; accuracy: number | null; fixAt: number } | null>(null);
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -163,6 +170,10 @@ export default function CamStamp({ onBack }: CamStampProps) {
   useEffect(() => {
     zoomRef.current = zoom;
   }, [zoom]);
+
+  useEffect(() => {
+    hasPermissionRef.current = hasPermission;
+  }, [hasPermission]);
 
   // Touch-pinch zoom support with browser zoom prevention
   useEffect(() => {
@@ -224,6 +235,26 @@ export default function CamStamp({ onBack }: CamStampProps) {
   // Incremented on every start/cleanup so a late getUserMedia resolution from a
   // superseded attempt (retry, unmount) stops its tracks instead of leaking.
   const cameraAttemptRef = useRef(0);
+  // --- Recuperação da câmera ao sair do app e retornar ---
+  // Ao voltar do segundo plano o stream pode estar congelado (último quadro
+  // parado). Estes refs evitam reacendimentos duplicados/concorrentes entre
+  // os vários eventos de retorno (visibilitychange, focus, pageshow e os
+  // eventos resume/appStateChange do Capacitor disparam quase juntos).
+  const mountedRef = useRef(false);
+  const hasPermissionRef = useRef<boolean | null>(null);
+  const cameraStartingRef = useRef(false);
+  const cameraStartAtRef = useRef(0);
+  const recoveryCheckInFlightRef = useRef(false);
+  const recoveryCheckPendingRef = useRef(false);
+  const recoveryDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const watchdogSampleRef = useRef<{ stream: MediaStream; currentTime: number; at: number } | null>(null);
+  // Indireção para as tracks chamarem a verificação de recuperação sem
+  // dependência circular (startCamera -> verificação -> startCamera).
+  const scheduleRecoveryRef = useRef<(() => void) | null>(null);
+  // Reacendimentos automáticos seguidos por congelamento, sem uma
+  // verificação saudável no meio. No limite, para de tentar sozinho e
+  // mostra a tela de câmera indisponível (Tentar novamente zera).
+  const frozenRestartCountRef = useRef(0);
   const deletedPhotoIdsRef = useRef<Set<string>>(new Set());
   // Serializes gallery writes so a delete can never be undone by a slower
   // capture/migration write landing after it.
@@ -342,12 +373,31 @@ export default function CamStamp({ onBack }: CamStampProps) {
     };
   }, []);
 
+  // Mesmas configurações em toda (re)abertura: câmera traseira na mesma
+  // resolução. O zoom é transformação CSS sobre o <video>, então ele se
+  // mantém sozinho ao reacender o stream.
+  const stopCurrentStream = useCallback(() => {
+    streamRef.current?.getTracks().forEach(track => track.stop());
+    streamRef.current = null;
+    const video = videoRef.current;
+    const attached = video?.srcObject as MediaStream | null;
+    attached?.getTracks().forEach(track => track.stop());
+    if (video) video.srcObject = null;
+    watchdogSampleRef.current = null;
+  }, []);
+
   // Real camera only: if getUserMedia fails there is no simulated fallback —
   // capture stays blocked and an error screen offers retry/back.
   const startCamera = useCallback(async () => {
     const attempt = ++cameraAttemptRef.current;
+    cameraStartingRef.current = true;
+    cameraStartAtRef.current = Date.now();
     setHasPermission(null);
     setCameraError(null);
+    // Liberar o stream antigo ANTES de reacender: no Android, segurar a
+    // câmera (mesmo congelada) faz o novo getUserMedia falhar com
+    // NotReadableError. O stream antigo já não serve para capturar.
+    stopCurrentStream();
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw Object.assign(new Error('getUserMedia indisponível'), { name: 'NotSupportedError' });
@@ -360,8 +410,14 @@ export default function CamStamp({ onBack }: CamStampProps) {
         stream.getTracks().forEach(track => track.stop());
         return;
       }
-      streamRef.current?.getTracks().forEach(track => track.stop());
       streamRef.current = stream;
+      // Se a track morrer/mutar com o módulo aberto (outro app pegou a
+      // câmera, retorno do segundo plano), agenda a verificação de
+      // recuperação. track.stop() nosso não dispara 'ended'.
+      stream.getVideoTracks().forEach(track => {
+        track.addEventListener('ended', () => scheduleRecoveryRef.current?.());
+        track.addEventListener('mute', () => scheduleRecoveryRef.current?.());
+      });
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         videoRef.current.play().catch(err => console.error("Video play error:", err));
@@ -381,8 +437,241 @@ export default function CamStamp({ onBack }: CamStampProps) {
               : 'Não foi possível abrir a câmera neste aparelho. Verifique a permissão e toque em Tentar novamente.'
       );
       setHasPermission(false);
+    } finally {
+      // Só a tentativa vigente limpa a trava; uma substituída não pode
+      // liberar a trava da tentativa nova.
+      if (attempt === cameraAttemptRef.current) {
+        cameraStartingRef.current = false;
+      }
     }
-  }, []);
+  }, [stopCurrentStream]);
+
+  // Verificação de recuperação ao voltar ao aplicativo: amostra o vídeo,
+  // espera ~700ms e amostra de novo. Saudável (currentTime avançando) não
+  // mexe em nada; pausado tenta play(); morto/congelado (track ended/muted,
+  // readyState baixo, currentTime parado) libera o stream e reacende com as
+  // mesmas configurações, sem sair do módulo. Se reacender falhar, cai na
+  // tela "Câmera indisponível" com Tentar novamente (sem foto simulada).
+  const runCameraRecoveryCheck = useCallback(async () => {
+    if (recoveryCheckInFlightRef.current) {
+      // Outro retorno enquanto já verificamos: repete ao terminar, em vez
+      // de perder o evento ou rodar duas verificações ao mesmo tempo.
+      recoveryCheckPendingRef.current = true;
+      return;
+    }
+    recoveryCheckInFlightRef.current = true;
+    const restartAfterFreeze = async () => {
+      if (frozenRestartCountRef.current >= 3) {
+        stopCurrentStream();
+        setCameraError('A câmera travou e não respondeu às tentativas automáticas de recuperação. Toque em Tentar novamente.');
+        setHasPermission(false);
+        return;
+      }
+      frozenRestartCountRef.current++;
+      await startCamera();
+    };
+    try {
+      do {
+        recoveryCheckPendingRef.current = false;
+        if (!mountedRef.current || document.hidden) return;
+
+        const sinceStartMs = Date.now() - cameraStartAtRef.current;
+        if (cameraStartingRef.current && sinceStartMs < 4000) {
+          // Já há uma (re)abertura em andamento: ela é a recuperação.
+          return;
+        }
+        if (cameraStartingRef.current) {
+          // getUserMedia travado há mais de 4s (ex.: pedido feito ao ir
+          // para o segundo plano): substitui a tentativa pendurada.
+          await startCamera();
+          continue;
+        }
+        if (hasPermissionRef.current === false) {
+          // Estava na tela de erro (ex.: usuário foi liberar a permissão
+          // nas configurações e voltou): tenta de novo automaticamente,
+          // com intervalo mínimo para não repetir o pedido em rajada.
+          if (sinceStartMs >= 3000) await startCamera();
+          continue;
+        }
+
+        const video = videoRef.current;
+        const stream = streamRef.current;
+        if (!video || !stream) {
+          if (hasPermissionRef.current === true) await startCamera();
+          continue;
+        }
+
+        const snapshot = (previousCurrentTime: number | null, sampleElapsedMs: number, playAttempted: boolean) => {
+          const tracks = stream.getVideoTracks();
+          return assessCameraHealth({
+            hasStream: streamRef.current === stream,
+            trackStates: tracks.map(track => track.readyState),
+            trackMuted: tracks.map(track => track.muted),
+            readyState: video.readyState,
+            paused: video.paused,
+            currentTime: video.currentTime,
+            previousCurrentTime,
+            sampleElapsedMs,
+            playAttempted,
+          });
+        };
+
+        const firstTime = video.currentTime;
+        const firstHealth = snapshot(null, 0, false);
+        if (firstHealth === 'dead') {
+          await restartAfterFreeze();
+          continue;
+        }
+        let playAttempted = false;
+        if (firstHealth === 'needs-play') {
+          playAttempted = true;
+          try {
+            await video.play();
+          } catch (err) {
+            console.warn('play() ao retornar ao aplicativo falhou:', err);
+          }
+        }
+
+        const sampledAt = Date.now();
+        await new Promise(resolve => setTimeout(resolve, 700));
+        // Saiu de novo, desmontou ou o stream foi trocado durante a espera:
+        // o próximo retorno (ou a nova abertura) cuida disso.
+        if (!mountedRef.current || document.hidden || streamRef.current !== stream) return;
+        if (cameraStartingRef.current) return;
+
+        const health = snapshot(firstTime, Date.now() - sampledAt, playAttempted);
+        if (health === 'healthy') {
+          frozenRestartCountRef.current = 0;
+          watchdogSampleRef.current = { stream, currentTime: video.currentTime, at: Date.now() };
+          continue;
+        }
+        if (Date.now() - cameraStartAtRef.current < 3000) {
+          // Stream recém-aberto ainda sem quadros: não reacende em cima;
+          // agenda nova verificação para daqui a pouco.
+          recoveryCheckPendingRef.current = true;
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          continue;
+        }
+        await restartAfterFreeze();
+      } while (recoveryCheckPendingRef.current && mountedRef.current && !document.hidden);
+    } finally {
+      recoveryCheckInFlightRef.current = false;
+    }
+  }, [startCamera, stopCurrentStream]);
+
+  // Debounce: visibilitychange + focus + pageshow + resume/appStateChange
+  // do Capacitor disparam quase juntos no mesmo retorno; vira uma
+  // verificação só.
+  const scheduleCameraRecoveryCheck = useCallback(() => {
+    if (recoveryDebounceRef.current) clearTimeout(recoveryDebounceRef.current);
+    recoveryDebounceRef.current = setTimeout(() => {
+      recoveryDebounceRef.current = null;
+      void runCameraRecoveryCheck();
+    }, 250);
+  }, [runCameraRecoveryCheck]);
+
+  useEffect(() => {
+    scheduleRecoveryRef.current = scheduleCameraRecoveryCheck;
+    return () => {
+      scheduleRecoveryRef.current = null;
+    };
+  }, [scheduleCameraRecoveryCheck]);
+
+  // Listeners de retorno ao aplicativo. Todos removidos no cleanup.
+  useEffect(() => {
+    mountedRef.current = true;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        scheduleCameraRecoveryCheck();
+      } else {
+        // Indo para o segundo plano: cancela verificação pendente e zera a
+        // amostra do watchdog para não acusar congelamento falso na volta.
+        if (recoveryDebounceRef.current) {
+          clearTimeout(recoveryDebounceRef.current);
+          recoveryDebounceRef.current = null;
+        }
+        watchdogSampleRef.current = null;
+      }
+    };
+    const onReturn = () => scheduleCameraRecoveryCheck();
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onReturn);
+    window.addEventListener('pageshow', onReturn);
+
+    // APK (Capacitor): resume/appStateChange são o sinal mais confiável de
+    // retorno no Android. Na web/PWA os listeners acima já cobrem.
+    let cancelled = false;
+    const removeCapacitorListeners: Array<() => void> = [];
+    if (isNativeApp()) {
+      void (async () => {
+        try {
+          const { App: CapacitorApp } = await import('@capacitor/app');
+          const handles = await Promise.all([
+            CapacitorApp.addListener('resume', onReturn),
+            CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+              if (isActive) onReturn();
+            }),
+          ]);
+          handles.forEach(handle => {
+            const remove = () => void handle.remove();
+            if (cancelled) {
+              remove();
+            } else {
+              removeCapacitorListeners.push(remove);
+            }
+          });
+        } catch (err) {
+          console.warn('Listeners de retorno do Capacitor indisponíveis:', err);
+        }
+      })();
+    }
+
+    // Watchdog discreto com o módulo visível: se algum retorno escapar dos
+    // eventos acima e a imagem estiver congelada, a verificação de
+    // recuperação é agendada do mesmo jeito. Não roda em segundo plano.
+    const watchdog = setInterval(() => {
+      if (document.hidden || cameraStartingRef.current || recoveryCheckInFlightRef.current) return;
+      if (hasPermissionRef.current !== true) return;
+      const video = videoRef.current;
+      const stream = streamRef.current;
+      if (!video || !stream) return;
+      const now = Date.now();
+      const previous = watchdogSampleRef.current;
+      watchdogSampleRef.current = { stream, currentTime: video.currentTime, at: now };
+      if (!previous || previous.stream !== stream) return;
+      const tracks = stream.getVideoTracks();
+      const health = assessCameraHealth({
+        hasStream: true,
+        trackStates: tracks.map(track => track.readyState),
+        trackMuted: tracks.map(track => track.muted),
+        readyState: video.readyState,
+        paused: video.paused,
+        currentTime: video.currentTime,
+        previousCurrentTime: previous.currentTime,
+        sampleElapsedMs: now - previous.at,
+        playAttempted: false,
+      });
+      if (health === 'healthy') {
+        frozenRestartCountRef.current = 0;
+      } else if (health === 'dead' || health === 'needs-play') {
+        scheduleCameraRecoveryCheck();
+      }
+    }, 3000);
+
+    return () => {
+      mountedRef.current = false;
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onReturn);
+      window.removeEventListener('pageshow', onReturn);
+      removeCapacitorListeners.forEach(remove => remove());
+      clearInterval(watchdog);
+      if (recoveryDebounceRef.current) {
+        clearTimeout(recoveryDebounceRef.current);
+        recoveryDebounceRef.current = null;
+      }
+    };
+  }, [scheduleCameraRecoveryCheck]);
 
   useEffect(() => {
     let watchId: number | null = null;
@@ -590,7 +879,17 @@ export default function CamStamp({ onBack }: CamStampProps) {
       return;
     }
     if (gpsQuality.level !== 'ok') {
-      setPendingGpsWarning(gpsQuality.reasons);
+      // Confirmação mantida, mas sem exibir precisão/idade na tela: os
+      // valores seguem só na avaliação interna e no carimbo da foto.
+      setPendingGpsWarning(gpsWarningDisplayReasons({
+        level: gpsQuality.level,
+        isStale: gpsAgeSeconds !== null && gpsAgeSeconds > GPS_MAX_AGE_SECONDS,
+        isImprecise: !!coords && (
+          coords.accuracy === null
+          || !Number.isFinite(coords.accuracy)
+          || coords.accuracy > GPS_MAX_ACCURACY_METERS
+        ),
+      }));
       return;
     }
     handleCapture();
@@ -716,7 +1015,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
           <div className={sizeClasses[settings.fontSize]}>{coordStr}</div>
           <div className={`${sizeClasses[settings.fontSize]} ${gpsQuality.level === 'ok' ? 'text-emerald-300' : 'text-amber-300'} font-bold`}>
             {coords
-              ? `GPS ${coords.accuracy != null ? `±${Math.round(coords.accuracy)} m` : 'precisão desconhecida'} • há ${Math.round(gpsAgeSeconds ?? 0)}s${gpsQuality.level !== 'ok' ? ' ⚠' : ''}`
+              ? `GPS ativo${gpsQuality.level !== 'ok' ? ' ⚠' : ''}`
               : `GPS sem sinal${gpsError ? ` — ${gpsError}` : ' — buscando satélites...'}`}
           </div>
           {settings.customText && (
@@ -789,7 +1088,10 @@ export default function CamStamp({ onBack }: CamStampProps) {
             </p>
             <div className="mt-6 flex items-center gap-3">
               <button
-                onClick={startCamera}
+                onClick={() => {
+                  frozenRestartCountRef.current = 0;
+                  void startCamera();
+                }}
                 className="px-6 py-2.5 bg-military-300 text-military-950 font-black rounded-full flex items-center gap-2 active:scale-95 transition-transform"
               >
                 <RefreshCcw size={18} /> Tentar novamente

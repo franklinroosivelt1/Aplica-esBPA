@@ -148,3 +148,97 @@ export function calculateBlocoVolume(lengthM: number, widthM: number, heightM: n
 export function volumeWithDiscount(volumeM3: number, discountPercent: number): number {
   return volumeM3 * (1 - discountPercent / 100);
 }
+
+/**
+ * Máscara de digitação das medidas: só dígitos e um separador decimal
+ * (vírgula ou ponto), igual em todos os campos — comprimento em m e
+ * diâmetros D1–D4 em cm. Não muda o valor nem o formato salvo.
+ */
+export function maskMeasureInput(raw: string): string {
+  const cleaned = raw.replace(/[^\d.,]/g, '');
+  const firstSep = cleaned.search(/[.,]/);
+  if (firstSep === -1) return cleaned;
+  const head = cleaned.slice(0, firstSep + 1);
+  const tail = cleaned.slice(firstSep + 1).replace(/[.,]/g, '');
+  return head + tail;
+}
+
+export interface CubagemCsvEntry {
+  type: 'tora' | 'bloco';
+  species?: string;
+  createdAt?: number;
+  selected?: boolean;
+  length?: number;
+  d1?: number;
+  d2?: number;
+  d3?: number;
+  d4?: number;
+  width?: number;
+  height?: number;
+  volume: number;
+  details?: string;
+}
+
+const csvCell = (value: string | number | undefined | null): string => {
+  if (value === undefined || value === null) return '';
+  const text = String(value);
+  return /[";\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+};
+
+const csvNumber = (value: number | undefined, digits: number): string =>
+  value === undefined || !Number.isFinite(value)
+    ? ''
+    : value.toFixed(digits).replace('.', ',');
+
+/**
+ * CSV completo das medidas (Excel PT-BR: separador ";" e vírgula
+ * decimal): TODAS as medidas informadas — tora (comprimento, D1–D4) e
+ * bloco (comprimento, largura, altura) — mais espécie, data/hora,
+ * diâmetros médios, volume e totais com desconto de 10% e 30%.
+ * Registros antigos sem algum campo saem com a célula vazia.
+ */
+export function buildCubagemCsv(entries: CubagemCsvEntry[]): string {
+  const header = [
+    'Tipo', 'Espécie', 'Data', 'Hora', 'Selecionado',
+    'Comprimento (m)',
+    'D1 - Topo (cm)', 'D2 - Topo (cm)', 'D3 - Base (cm)', 'D4 - Base (cm)',
+    'Diâmetro médio do topo (cm)', 'Diâmetro médio da base (cm)',
+    'Largura do bloco (m)', 'Altura do bloco (m)',
+    'Volume (m³)', 'Volume com desconto de 10% (m³)', 'Volume com desconto de 30% (m³)',
+    'Detalhes',
+  ];
+  const lines = [header.join(';')];
+  for (const e of entries) {
+    const when = e.createdAt ? new Date(e.createdAt) : null;
+    const means = e.type === 'tora'
+      && e.d1 !== undefined && e.d2 !== undefined && e.d3 !== undefined && e.d4 !== undefined
+      ? toraMeanDiameters(e.d1, e.d2, e.d3, e.d4)
+      : null;
+    lines.push([
+      e.type === 'tora' ? 'Tora' : 'Bloco',
+      csvCell(e.species ?? ''),
+      when ? when.toLocaleDateString('pt-BR') : '',
+      when ? when.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '',
+      e.selected === false ? 'Não' : 'Sim',
+      csvNumber(e.length, 2),
+      csvNumber(e.d1, 1), csvNumber(e.d2, 1), csvNumber(e.d3, 1), csvNumber(e.d4, 1),
+      csvNumber(means?.dTop, 1), csvNumber(means?.dBase, 1),
+      csvNumber(e.width, 2), csvNumber(e.height, 2),
+      csvNumber(e.volume, 4),
+      csvNumber(volumeWithDiscount(e.volume, 10), 4),
+      csvNumber(volumeWithDiscount(e.volume, 30), 4),
+      csvCell(e.details ?? ''),
+    ].join(';'));
+  }
+  const total = entries.reduce((acc, e) => acc + (e.volume || 0), 0);
+  const selectedTotal = entries
+    .filter(e => e.selected !== false)
+    .reduce((acc, e) => acc + (e.volume || 0), 0);
+  lines.push('');
+  lines.push(['Total geral (m³)', csvNumber(total, 4)].join(';'));
+  lines.push(['Total selecionado (m³)', csvNumber(selectedTotal, 4)].join(';'));
+  lines.push(['Total selecionado com desconto de 10% (m³)', csvNumber(volumeWithDiscount(selectedTotal, 10), 4)].join(';'));
+  lines.push(['Total selecionado com desconto de 30% (m³)', csvNumber(volumeWithDiscount(selectedTotal, 30), 4)].join(';'));
+  // BOM para o Excel abrir acentos corretamente
+  return '\uFEFF' + lines.join('\r\n');
+}

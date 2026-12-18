@@ -18,9 +18,21 @@ import {
   ChevronUp,
   ChevronDown,
   Crop,
-  Pencil
+  Pencil,
+  RectangleVertical,
+  RectangleHorizontal
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
+import {
+  computeFotoPdfLayout,
+  resolveFotoPdfOrientation,
+  isFotoPdfOrientation,
+  jpegExifOrientation,
+  stripJpegApp1Segments,
+  FOTO_PDF_MAX_DIMENSION_PX,
+  FOTO_PDF_JPEG_QUALITY,
+  type FotoPdfOrientation,
+} from '../utils/fotoPdf';
 
 interface FotoPDFProps {
   onBack: () => void;
@@ -32,6 +44,10 @@ interface PdfSheet {
   id: string;
   slotCount: 1 | 2;
   photos: string[];
+  // Orientação da folha escolhida pelo usuário (Retrato/Paisagem), por folha.
+  // Ausente = automática/sugerida pelo formato da foto (e rascunhos antigos
+  // sem o campo continuam abrindo com o comportamento de antes).
+  orientation?: FotoPdfOrientation;
 }
 
 const makeSheetId = () => `sheet_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -88,6 +104,7 @@ async function idbDraftLoad(): Promise<PdfSheet[] | null> {
         id: typeof sheet.id === 'string' && sheet.id ? sheet.id : makeSheetId(),
         slotCount: sheet.slotCount === 2 ? 2 : 1,
         photos,
+        ...(isFotoPdfOrientation(sheet.orientation) ? { orientation: sheet.orientation } : {}),
       });
     }
     return sheets;
@@ -143,8 +160,40 @@ const loadImage = (src: string): Promise<HTMLImageElement> => {
   });
 };
 
-// Optimized image downscaling helper to prevent Out-Of-Memory (OOM) crashes on low-end smartphones
-const resizeImageFile = (file: File, maxDim = 1600, quality = 0.82): Promise<string> => {
+const dataUrlToBytes = (dataUrl: string): Uint8Array | null => {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) return null;
+  try {
+    const binary = atob(dataUrl.slice(commaIdx + 1));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+};
+
+const jpegBytesToDataUrl = (bytes: Uint8Array): string => {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return `data:image/jpeg;base64,${btoa(binary)}`;
+};
+
+// Importação mantendo a qualidade: um JPEG já dentro do tamanho aceito e com
+// orientação normal é guardado como veio (sem recompressão; só saem os
+// metadados EXIF/XMP, que podem trazer GPS). Recodifica em canvas apenas
+// quando precisa: foto maior que o teto (evita travar aparelhos fracos),
+// EXIF indicando giro (o jsPDF embute o JPEG como está e ignoraria o giro)
+// ou outro formato (PNG/WebP/HEIC...). A recodificação é em alta resolução
+// e qualidade JPEG alta, para a foto preencher a folha do PDF nítida.
+const resizeImageFile = (
+  file: File,
+  maxDim = FOTO_PDF_MAX_DIMENSION_PX,
+  quality = FOTO_PDF_JPEG_QUALITY,
+): Promise<string> => {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = (e) => {
@@ -154,6 +203,17 @@ const resizeImageFile = (file: File, maxDim = 1600, quality = 0.82): Promise<str
       img.onload = () => {
         let width = img.naturalWidth || img.width;
         let height = img.naturalHeight || img.height;
+
+        const isJpeg = /^data:image\/jpe?g;/i.test(src);
+        if (isJpeg && width <= maxDim && height <= maxDim) {
+          const bytes = dataUrlToBytes(src);
+          const exifOrientation = bytes ? jpegExifOrientation(bytes) : null;
+          if (bytes && (exifOrientation === null || exifOrientation === 1)) {
+            resolve(jpegBytesToDataUrl(stripJpegApp1Segments(bytes)));
+            return;
+          }
+        }
+
         if (width > maxDim || height > maxDim) {
           if (width > height) {
             height = Math.round((height * maxDim) / width);
@@ -168,6 +228,9 @@ const resizeImageFile = (file: File, maxDim = 1600, quality = 0.82): Promise<str
         canvas.height = height;
         const ctx = canvas.getContext('2d');
         if (!ctx) return resolve(src);
+        // Fundo branco: PNG com transparência não vira preto no JPEG.
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
         resolve(canvas.toDataURL('image/jpeg', quality));
       };
@@ -178,6 +241,45 @@ const resizeImageFile = (file: File, maxDim = 1600, quality = 0.82): Promise<str
     reader.readAsDataURL(file);
   });
 };
+
+// Alternância Retrato/Paisagem de uma folha, no mesmo padrão visual do
+// seletor 1 Foto/2 Fotos (fundo branco, ativo azul-petróleo com texto branco).
+function SheetOrientationToggle({
+  value,
+  onChange,
+}: {
+  value: FotoPdfOrientation;
+  onChange: (orientation: FotoPdfOrientation) => void;
+}) {
+  const options: { orientation: FotoPdfOrientation; label: string; Icon: typeof RectangleVertical }[] = [
+    { orientation: 'portrait', label: 'Retrato', Icon: RectangleVertical },
+    { orientation: 'landscape', label: 'Paisagem', Icon: RectangleHorizontal },
+  ];
+  return (
+    <div
+      className="inline-flex rounded-xl bg-white border border-military-700 p-0.5 shadow-xs"
+      role="group"
+      aria-label="Orientação da folha"
+    >
+      {options.map(({ orientation, label, Icon }) => (
+        <button
+          key={orientation}
+          type="button"
+          aria-pressed={value === orientation}
+          onClick={() => onChange(orientation)}
+          className={`px-2.5 py-1 rounded-lg font-mono text-[10px] font-black uppercase transition-all cursor-pointer flex items-center gap-1 ${
+            value === orientation
+              ? 'bg-[#14707f] text-white shadow-xs'
+              : 'text-military-200 hover:bg-military-850'
+          }`}
+          title={`Folha em ${label}`}
+        >
+          <Icon size={12} /> {label}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 export default function FotoPDF({ onBack }: FotoPDFProps) {
   const [sheets, setSheets] = useState<PdfSheet[]>([]);
@@ -192,6 +294,11 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
   // Saving only starts after the saved draft has been loaded, so the initial
   // empty state can never overwrite a draft from a previous session.
   const [draftHydrated, setDraftHydrated] = useState(false);
+  // Dimensões naturais das fotos das folhas (chave "sheetId:índice"), só para
+  // mostrar a orientação efetiva quando ela é automática/sugerida.
+  const [photoDims, setPhotoDims] = useState<
+    Record<string, { src: string; width: number; height: number }>
+  >({});
 
   // Detail modal state
   const [selectedPhotoLoc, setSelectedPhotoLoc] = useState<{ sheetId: string; photoIdx: number } | null>(null);
@@ -286,6 +393,69 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
       });
   }, [sheets, draftHydrated]);
 
+  // Mede as fotos das folhas (para a orientação automática) e descarta
+  // medidas de folhas/fotos que saíram do documento.
+  const photoDimsRef = useRef(photoDims);
+  useEffect(() => {
+    photoDimsRef.current = photoDims;
+  }, [photoDims]);
+  useEffect(() => {
+    let cancelled = false;
+    const validKeys = new Set<string>();
+    sheets.forEach(sheet => {
+      sheet.photos.forEach((src, photoIdx) => {
+        const key = `${sheet.id}:${photoIdx}`;
+        validKeys.add(key);
+        if (photoDimsRef.current[key]?.src === src) return;
+        loadImage(src)
+          .then(img => {
+            if (cancelled) return;
+            setPhotoDims(prev =>
+              prev[key]?.src === src
+                ? prev
+                : {
+                    ...prev,
+                    [key]: {
+                      src,
+                      width: img.naturalWidth || img.width,
+                      height: img.naturalHeight || img.height,
+                    },
+                  },
+            );
+          })
+          .catch(() => undefined);
+      });
+    });
+    setPhotoDims(prev => {
+      const staleKeys = Object.keys(prev).filter(key => !validKeys.has(key));
+      if (staleKeys.length === 0) return prev;
+      const next = { ...prev };
+      staleKeys.forEach(key => delete next[key]);
+      return next;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sheets]);
+
+  // Orientação que a folha terá no PDF: escolha do usuário ou, sem escolha,
+  // a sugerida pelo formato da foto (2 fotos = Retrato, como antes).
+  const effectiveSheetOrientation = (sheet: PdfSheet): FotoPdfOrientation => {
+    const firstSrc = sheet.photos[0];
+    const firstDims = photoDims[`${sheet.id}:0`];
+    return resolveFotoPdfOrientation(
+      sheet.photos.length,
+      firstDims?.src === firstSrc ? firstDims : null,
+      sheet.orientation,
+    );
+  };
+
+  const handleSetSheetOrientation = (sheetId: string, orientation: FotoPdfOrientation) => {
+    setSheets(prev =>
+      prev.map(s => (s.id === sheetId && s.orientation !== orientation ? { ...s, orientation } : s)),
+    );
+  };
+
   const appendPhotosToSheets = useCallback((newPhotos: string[], targetSheetId: string | null) => {
     if (newPhotos.length === 0) return;
     setSheets(prev => {
@@ -317,7 +487,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
     if (!files || files.length === 0) return;
 
     const fileList = Array.from(files) as File[];
-    const readPromises = fileList.map((file: File) => resizeImageFile(file, 1600, 0.82));
+    const readPromises = fileList.map((file: File) => resizeImageFile(file));
 
     Promise.all(readPromises)
       .then(base64Images => {
@@ -385,7 +555,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
       ctx.drawImage(video, 0, 0);
     }
 
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    const dataUrl = canvas.toDataURL('image/jpeg', FOTO_PDF_JPEG_QUALITY);
     setCurrentPhoto(dataUrl);
     setMode('review');
   }, [zoom]);
@@ -419,7 +589,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
       }
 
       ctx.drawImage(imgObj, 0, 0);
-      const rotatedDataUrl = canvas.toDataURL('image/jpeg', 0.85);
+      const rotatedDataUrl = canvas.toDataURL('image/jpeg', FOTO_PDF_JPEG_QUALITY);
       setCurrentPhoto(rotatedDataUrl);
     };
     imgObj.src = currentPhoto;
@@ -448,7 +618,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
       }
 
       ctx.drawImage(imgObj, 0, 0);
-      const rotatedDataUrl = canvas.toDataURL('image/jpeg', 0.85);
+      const rotatedDataUrl = canvas.toDataURL('image/jpeg', FOTO_PDF_JPEG_QUALITY);
 
       setSheets(prev =>
         prev.map(s => {
@@ -530,6 +700,8 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
           id: makeSheetId(),
           slotCount: 1,
           photos: [secondPhoto],
+          // A folha nova herda a orientação que o usuário tinha escolhido.
+          ...(current.orientation ? { orientation: current.orientation } : {}),
         });
       } else {
         next[idx] = {
@@ -586,7 +758,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
       }
 
       ctx.drawImage(imgObj, 0, 0);
-      const rotatedDataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      const rotatedDataUrl = canvas.toDataURL('image/jpeg', FOTO_PDF_JPEG_QUALITY);
       setCropBox({ x: 0.05, y: 0.05, w: 0.9, h: 0.9 });
       setCropTarget(prev => (prev ? { ...prev, src: rotatedDataUrl } : null));
     };
@@ -690,7 +862,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
       if (!ctx) return;
 
       ctx.drawImage(imgObj, sx, sy, sw, sh, 0, 0, sw, sh);
-      const croppedDataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      const croppedDataUrl = canvas.toDataURL('image/jpeg', FOTO_PDF_JPEG_QUALITY);
 
       if (cropTarget.type === 'sheet') {
         const { sheetId, photoIdx } = cropTarget;
@@ -732,73 +904,49 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
             }
           })
         );
-        return { slotCount: sheet.slotCount, loadedPhotos };
+        return { orientation: sheet.orientation, loadedPhotos };
       })
     );
 
     let pdf: jsPDF | null = null;
 
+    // Uma página A4 por folha, cada uma na sua orientação (Retrato/Paisagem
+    // podem se misturar no mesmo documento). A foto ocupa o maior espaço
+    // possível da página, com margem pequena, sem distorcer (contain) e
+    // centralizada; com 2 fotos, cada uma ocupa metade da folha.
     loadedSheets.forEach((sheet, pageIdx) => {
-      if (sheet.loadedPhotos.length === 2) {
-        // A4 Portrait (210mm x 297mm) with 2 proportional photos stacked neatly on the same sheet
-        const pageWidth = 210;
-        const pageHeight = 297;
-        const margin = 8;
-        const gap = 6;
-        const slotWidth = pageWidth - margin * 2;
-        const slotHeight = (pageHeight - margin * 2 - gap) / 2;
+      const layout = computeFotoPdfLayout(
+        sheet.loadedPhotos.map(item => ({ width: item.naturalWidth, height: item.naturalHeight })),
+        sheet.orientation,
+      );
 
-        if (pageIdx === 0) {
-          pdf = new jsPDF({
-            orientation: 'portrait',
-            unit: 'mm',
-            format: [pageWidth, pageHeight]
-          });
-        } else {
-          pdf!.addPage([pageWidth, pageHeight], 'portrait');
-        }
-
-        sheet.loadedPhotos.forEach((item, slotIdx) => {
-          const slotTop = margin + slotIdx * (slotHeight + gap);
-          const scale = Math.min(slotWidth / item.naturalWidth, slotHeight / item.naturalHeight);
-          const drawW = Math.round(item.naturalWidth * scale * 10) / 10;
-          const drawH = Math.round(item.naturalHeight * scale * 10) / 10;
-          const drawX = Math.round((margin + (slotWidth - drawW) / 2) * 10) / 10;
-          const drawY = Math.round((slotTop + (slotHeight - drawH) / 2) * 10) / 10;
-
-          const format = item.img.toLowerCase().includes('png') ? 'PNG' : 'JPEG';
-          pdf!.addImage(item.img, format, drawX, drawY, drawW, drawH, undefined, 'FAST');
-        });
+      if (pageIdx === 0) {
+        pdf = new jsPDF({ orientation: layout.orientation, unit: 'mm', format: 'a4' });
       } else {
-        // Full-page single image preserving exact landscape/portrait orientation
-        const item = sheet.loadedPhotos[0];
-        const margin = 4;
-        const isLandscape = item.naturalWidth >= item.naturalHeight;
-        const orientation = isLandscape ? 'landscape' : 'portrait';
-
-        let pageWidth = isLandscape ? 297 : 210;
-        let imageWidth = pageWidth - margin * 2;
-        let imageHeight = imageWidth * (item.naturalHeight / item.naturalWidth);
-        let pageHeight = imageHeight + margin * 2;
-
-        pageWidth = Math.round(pageWidth * 10) / 10;
-        pageHeight = Math.round(pageHeight * 10) / 10;
-        imageWidth = Math.round(imageWidth * 10) / 10;
-        imageHeight = Math.round(imageHeight * 10) / 10;
-
-        if (pageIdx === 0) {
-          pdf = new jsPDF({
-            orientation,
-            unit: 'mm',
-            format: [pageWidth, pageHeight]
-          });
-        } else {
-          pdf!.addPage([pageWidth, pageHeight], orientation);
-        }
-
-        const format = item.img.toLowerCase().includes('png') ? 'PNG' : 'JPEG';
-        pdf!.addImage(item.img, format, margin, margin, imageWidth, imageHeight, undefined, 'FAST');
+        pdf!.addPage('a4', layout.orientation);
       }
+
+      sheet.loadedPhotos.forEach((item, slotIdx) => {
+        const placement = layout.placements[slotIdx];
+        // Formato pelo prefixo do dataURL (o base64 pode conter "png" por acaso).
+        const format = /^data:image\/png;/i.test(item.img)
+          ? 'PNG'
+          : /^data:image\/webp;/i.test(item.img)
+            ? 'WEBP'
+            : 'JPEG';
+        // JPEG entra no PDF como está, sem recompressão (o jsPDF embute os
+        // bytes originais em DCTDecode); PNG usa compressão sem perda.
+        pdf!.addImage(
+          item.img,
+          format,
+          placement.xMm,
+          placement.yMm,
+          placement.widthMm,
+          placement.heightMm,
+          undefined,
+          format === 'JPEG' ? 'NONE' : 'FAST',
+        );
+      });
     });
 
     if (!pdf) return;
@@ -855,6 +1003,9 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
   const selectedSheetNumber = selectedPhotoLoc
     ? sheets.findIndex(s => s.id === selectedPhotoLoc.sheetId) + 1
     : 0;
+  const selectedSheet = selectedPhotoLoc
+    ? sheets.find(s => s.id === selectedPhotoLoc.sheetId) || null
+    : null;
 
   const draftErrorElement = draftError ? (
     <div role="alert" className="bg-red-950/95 text-white border border-red-500 px-4 py-3 rounded-2xl shadow-2xl flex items-start gap-3">
@@ -873,7 +1024,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
     <div className="fixed inset-0 z-[140] bg-black/95 flex flex-col p-4 sm:p-6 select-none text-white">
       <div className="flex items-center justify-between mb-3">
         <div className="flex items-center gap-2">
-          <Crop className="w-4 h-4 text-sky-700" />
+          <Crop className="w-4 h-4 text-sky-400" />
           <span className="text-xs font-mono font-black tracking-wider text-white uppercase">
             Ajustar Corte da Imagem
           </span>
@@ -888,7 +1039,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
         </button>
       </div>
 
-      <p className="text-[11px] font-mono text-military-400 text-center mb-3">
+      <p className="text-[11px] font-mono text-military-650 text-center mb-3">
         Arraste as bordas ou cantos para selecionar a área desejada
       </p>
 
@@ -1381,7 +1532,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
                   </div>
 
                   {/* Per-Sheet 1 Foto vs 2 Fotos Selector */}
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap justify-end">
                     <div className="inline-flex rounded-xl bg-white border border-military-700 p-0.5 shadow-xs">
                       <button
                         type="button"
@@ -1406,6 +1557,12 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
                         2 Fotos
                       </button>
                     </div>
+
+                    {/* Per-Sheet Retrato vs Paisagem Selector */}
+                    <SheetOrientationToggle
+                      value={effectiveSheetOrientation(sheet)}
+                      onChange={orientation => handleSetSheetOrientation(sheet.id, orientation)}
+                    />
                   </div>
                 </div>
 
@@ -1566,7 +1723,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
       {selectedPhotoLoc && selectedPhotoUrl && (
         <div className="fixed inset-0 z-[120] bg-black/95 flex flex-col p-6 text-white">
           <div className="flex items-center justify-between mb-4">
-            <span className="text-xs font-mono font-bold tracking-widest text-military-400 uppercase">
+            <span className="text-xs font-mono font-bold tracking-widest text-military-650 uppercase">
               Folha {selectedSheetNumber} — Foto {selectedPhotoLoc.photoIdx + 1}
             </span>
             <button
@@ -1581,12 +1738,23 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
             <img src={selectedPhotoUrl} className="max-w-full max-h-[65vh] object-contain rounded-xl" alt="Page Detail" />
           </div>
 
-          {/* Controls: Girar Esq, Girar Dir, Cortar, Excluir, Concluir */}
+          {/* Controls: Orientação da folha, Girar Esq, Girar Dir, Cortar, Excluir, Concluir */}
           <div className="mt-5 space-y-2.5 w-full max-w-md mx-auto">
+            {selectedSheet && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-mono font-black uppercase tracking-wider text-military-650">
+                  Orientação da folha
+                </span>
+                <SheetOrientationToggle
+                  value={effectiveSheetOrientation(selectedSheet)}
+                  onChange={orientation => handleSetSheetOrientation(selectedSheet.id, orientation)}
+                />
+              </div>
+            )}
             <div className="grid grid-cols-3 gap-2.5">
               <button
                 onClick={() => handleRotateSheetPhoto(selectedPhotoLoc.sheetId, selectedPhotoLoc.photoIdx, 'left')}
-                className="py-3 bg-military-800 hover:bg-military-850 text-white font-black rounded-xl flex flex-col items-center justify-center gap-1 border border-military-750 active:scale-95 transition-all text-[10px] cursor-pointer shadow-md"
+                className="py-3 bg-military-800 hover:bg-military-850 text-military-300 font-black rounded-xl flex flex-col items-center justify-center gap-1 border border-military-750 active:scale-95 transition-all text-[10px] cursor-pointer shadow-md"
                 title="Girar para Esquerda"
               >
                 <RotateCcw size={16} />
@@ -1594,7 +1762,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
               </button>
               <button
                 onClick={() => handleRotateSheetPhoto(selectedPhotoLoc.sheetId, selectedPhotoLoc.photoIdx, 'right')}
-                className="py-3 bg-military-800 hover:bg-military-850 text-white font-black rounded-xl flex flex-col items-center justify-center gap-1 border border-military-750 active:scale-95 transition-all text-[10px] cursor-pointer shadow-md"
+                className="py-3 bg-military-800 hover:bg-military-850 text-military-300 font-black rounded-xl flex flex-col items-center justify-center gap-1 border border-military-750 active:scale-95 transition-all text-[10px] cursor-pointer shadow-md"
                 title="Girar para Direita"
               >
                 <RotateCw size={16} />

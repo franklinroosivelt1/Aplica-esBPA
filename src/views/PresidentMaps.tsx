@@ -38,12 +38,31 @@ import {
   AlertTriangle,
   Search,
   SlidersHorizontal,
+  Pause,
+  Play,
 } from 'lucide-react';
 import { decimalToDMS } from '../utils/coords';
+import {
+  geodesicDistanceKm, polylineDistanceKm, polygonAreaHectares,
+  moveMeasurePoint, compassHeadingDeg, smoothHeadingDeg,
+} from '../utils/geoMeasure';
+import {
+  nextTrackState, shouldRecordPoint, trackElapsedSeconds,
+  type TrackRecordingState,
+} from '../utils/trackRecording';
+import {
+  isNativeApp, nativeTrackStart, nativeTrackPause, nativeTrackResume,
+  nativeTrackStop, nativeTrackCancel, nativeTrackGetState,
+} from '../utils/native';
 import brandLogo from '../assets/images/batalhao_ambiental_logo_1779854041969.png';
 import { parseUploadedFile, SicarProperty, getPreloadedAcreBase, isDemonstrativeLayerName, displayLayerName } from '../utils/sicarEngine';
 import { getStoredLayers, getCustomOwners, saveCustomOwner, importCustomOwnersCsv } from '../utils/sicarStorage';
 import type { ImportedMap, KmlData, SavedPoint, SavedDistance, SavedArea, BaseMapType } from '../utils/mapTypes';
+import {
+  buildSavedItems, filterSavedItems, countSavedItemsByKind,
+  formatSavedItemDate, SAVED_ITEM_FILTERS, SAVED_ITEM_KIND_LABEL,
+  type SavedItemEntry, type SavedItemFilter, type SavedItemKind,
+} from '../utils/savedItems';
 import { TILE_SIZE, latLngToWorldPixel, worldPixelToLatLng, tileUrlForType } from '../utils/mapTiles';
 import { dbSaveTile, dbGetTile, dbTrimTileCache, dbSaveMap, dbGetMaps, dbDeleteMap, dbSaveKml, dbGetKmls, dbDeleteKml, dbSaveCompactLayer, dbGetCompactLayer, dbDeleteCompactLayer, dbSaveCarAttrTable, dbGetCarAttrTables, dbDeleteCarAttrTable } from '../utils/mapsDb';
 import type { CarAttrTableRecord } from '../utils/mapsDb';
@@ -225,16 +244,9 @@ const layerFeatureCount = (layer: KmlData): number =>
   layer.compact ? layer.compact.featureCount : layer.features.length;
 
 // --- HAVERSINE GEODETIC DISTANCE MATH ---
-function calculateHaversineDistance(pt1: { lat: number; lng: number }, pt2: { lat: number; lng: number }): number {
-  const R = 6371; // Earth major radius in km
-  const dLat = (pt2.lat - pt1.lat) * Math.PI / 180;
-  const dLng = (pt2.lng - pt1.lng) * Math.PI / 180;
-  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-            Math.cos(pt1.lat * Math.PI / 180) * Math.cos(pt2.lat * Math.PI / 180) *
-            Math.sin(dLng / 2) * Math.sin(dLng / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
-}
+// Distância geodésica (km) entre coordenadas — ver utils/geoMeasure,
+// com testes de distâncias conhecidas. Nunca escala de tela/projeção.
+const calculateHaversineDistance = geodesicDistanceKm;
 
 // --- GPS TRACK SANITIZER & ANOMALY FILTER (ANTI-TELEPORTATION) ---
 function sanitizeTrackPoints(rawPoints: Array<{ lat: number; lng: number; time?: number; accuracy?: number }>): {
@@ -428,35 +440,57 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   const [smoothHeading, setSmoothHeading] = useState<number>(0);
   const prevHeading = useRef<number>(0);
 
-  // Smooth continuous heading to avoid 359 -> 0 degree spinning/jitter
-  useEffect(() => {
-    let diff = deviceHeading - (prevHeading.current % 360);
-    if (diff > 180) diff -= 360;
-    if (diff < -180) diff += 360;
-    const nextHeading = prevHeading.current + diff;
-    setSmoothHeading(nextHeading);
-    prevHeading.current = nextHeading;
-  }, [deviceHeading]);
+  // Seta direcional: aponta SEMPRE para a frente do smartphone (topo do
+  // aparelho), pela bússola — mapa mantido com norte para cima. Sem
+  // bússola, a seta fica para cima, sem erro.
+  const compassPermissionAsked = useRef(false);
+  const requestCompassPermission = () => {
+    if (compassPermissionAsked.current) return;
+    compassPermissionAsked.current = true;
+    const doe = DeviceOrientationEvent as unknown as {
+      requestPermission?: () => Promise<string>;
+    };
+    if (typeof doe?.requestPermission === 'function') {
+      doe.requestPermission().catch(() => {});
+    }
+  };
 
-  // Listener for dynamic device orientation/compass heading
+  const compassAbsoluteSeen = useRef(false);
   useEffect(() => {
     const handleOrientation = (e: DeviceOrientationEvent) => {
-      let heading = (e as any).webkitCompassHeading;
-      if (heading === undefined) {
-        if (e.alpha !== null && e.alpha !== undefined) {
-          heading = 360 - e.alpha;
-        }
+      // Android dispara os dois eventos; o absoluto (norte verdadeiro)
+      // manda — o relativo só entra se o absoluto nunca chegar.
+      if ((e as DeviceOrientationEvent & { absolute?: boolean }).absolute) {
+        compassAbsoluteSeen.current = true;
+      } else if (compassAbsoluteSeen.current
+        && !(e as DeviceOrientationEvent & { webkitCompassHeading?: number }).webkitCompassHeading) {
+        return;
       }
-      if (heading !== undefined && heading !== null) {
-        setDeviceHeading(heading);
-      }
+      const screenAngle = (window.screen?.orientation?.angle ?? 0) as number;
+      const heading = compassHeadingDeg(
+        e as DeviceOrientationEvent & { webkitCompassHeading?: number },
+        screenAngle,
+      );
+      if (heading !== null) setDeviceHeading(heading);
     };
-
+    // 'deviceorientationabsolute' (Android) traz o norte verdadeiro;
+    // 'deviceorientation' cobre iOS (webkitCompassHeading).
+    window.addEventListener('deviceorientationabsolute', handleOrientation as EventListener);
     window.addEventListener('deviceorientation', handleOrientation);
     return () => {
+      window.removeEventListener('deviceorientationabsolute', handleOrientation as EventListener);
       window.removeEventListener('deviceorientation', handleOrientation);
     };
   }, []);
+
+  // Suavização circular contínua (sem salto 359→0, sem tremida)
+  useEffect(() => {
+    const next = smoothHeadingDeg(prevHeading.current, deviceHeading);
+    if (next !== prevHeading.current) {
+      prevHeading.current = next;
+      setSmoothHeading(next);
+    }
+  }, [deviceHeading]);
 
   // Selected feature ballon state
   const [selectedFeature, setSelectedFeature] = useState<{
@@ -515,6 +549,11 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   const [measuringMode, setMeasuringMode] = useState<'none' | 'add_point' | 'measure_distance' | 'measure_area'>('none');
   const [measurePoints, setMeasurePoints] = useState<Array<{ lat: number; lng: number }>>([]);
   const [areaPoints, setAreaPoints] = useState<Array<{ lat: number; lng: number }>>([]);
+  // Ajuste de medição já salva: salvar atualiza o registro existente.
+  const [editingSavedDistanceId, setEditingSavedDistanceId] = useState<string | null>(null);
+  const [editingSavedAreaId, setEditingSavedAreaId] = useState<string | null>(null);
+  // Marcador sendo arrastado (segurar e arrastar) na medição
+  const [draggingMeasure, setDraggingMeasure] = useState<{ mode: 'measure_distance' | 'measure_area'; index: number } | null>(null);
   
   // Saved Points List (with automatic GPS glitch / anomaly sanitization)
   const [savedPoints, setSavedPoints] = useState<SavedPoint[]>(() => {
@@ -607,7 +646,10 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   // Point expansion and editing states
   const [editingPointId, setEditingPointId] = useState<string | null>(null);
-  const [expandedPointMenuId, setExpandedPointMenuId] = useState<string | null>(null);
+  // Lista única da aba Pontos Salvos (pontos/distâncias/áreas/trilhas)
+  const [savedItemsFilter, setSavedItemsFilter] = useState<SavedItemFilter>('todos');
+  const [expandedSavedItemId, setExpandedSavedItemId] = useState<string | null>(null);
+  const [confirmingDeleteSavedItemId, setConfirmingDeleteSavedItemId] = useState<string | null>(null);
 
   // Collapsible Submenu Dropdowns states
   const [isGeoMapsOpen, setIsGeoMapsOpen] = useState(false);
@@ -730,11 +772,29 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   const [trackName, setTrackName] = useState<string>(() => {
     return localStorage.getItem('president_recorded_track_name') || '';
   });
+  // Pausa da trilha: pausado não grava pontos nem conta tempo.
+  const [isTrackPaused, setIsTrackPaused] = useState<boolean>(() => {
+    return localStorage.getItem('president_recording_paused') === 'true';
+  });
+  const [trackPausedTotalMs, setTrackPausedTotalMs] = useState<number>(() => {
+    const saved = localStorage.getItem('president_recording_paused_total');
+    return saved ? parseInt(saved) : 0;
+  });
+  const [trackPausedAt, setTrackPausedAt] = useState<number | null>(() => {
+    const saved = localStorage.getItem('president_recording_paused_at');
+    return saved ? parseInt(saved) : null;
+  });
+  const trackState: TrackRecordingState = !isRecordingGpsTrack
+    ? 'idle'
+    : isTrackPaused ? 'paused' : 'recording';
 
   // Synchronize active GPS recording states to localStorage for complete offline / background survival
   useEffect(() => {
     localStorage.setItem('president_recording_active', isRecordingGpsTrack ? 'true' : 'false');
     if (!isRecordingGpsTrack) {
+      localStorage.removeItem('president_recording_paused');
+      localStorage.removeItem('president_recording_paused_total');
+      localStorage.removeItem('president_recording_paused_at');
       localStorage.removeItem('president_recorded_points');
       localStorage.removeItem('president_recorded_distance');
       localStorage.removeItem('president_recorded_elapsed_time');
@@ -773,6 +833,18 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     }
   }, [trackName, isRecordingGpsTrack]);
 
+  useEffect(() => {
+    if (isRecordingGpsTrack) {
+      localStorage.setItem('president_recording_paused', isTrackPaused ? 'true' : 'false');
+      localStorage.setItem('president_recording_paused_total', trackPausedTotalMs.toString());
+      if (trackPausedAt !== null) {
+        localStorage.setItem('president_recording_paused_at', trackPausedAt.toString());
+      } else {
+        localStorage.removeItem('president_recording_paused_at');
+      }
+    }
+  }, [isRecordingGpsTrack, isTrackPaused, trackPausedTotalMs, trackPausedAt]);
+
   // Local state for GPS track name input field
   const [inputTrackName, setInputTrackName] = useState('');
 
@@ -786,6 +858,16 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   const mouseDownTime = useRef(0);
   const touchStartTime = useRef(0);
   const lastTouchTime = useRef<number>(0);
+
+  // Segurar e arrastar marcador da medição (distância/área)
+  const measureDragRef = useRef<{
+    mode: 'measure_distance' | 'measure_area';
+    index: number;
+    startX: number;
+    startY: number;
+    active: boolean;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
 
   // Touch gesture support for rotation and zoom pinch
   const touchState = useRef<{
@@ -1006,7 +1088,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     setGpsCoords({ lat, lng, accuracy });
 
     // 3. If track recording is active and not in simulated mode, apply strict GIS filtering
-    if (isRecordingGpsTrack) {
+    if (shouldRecordPoint(trackState) && !isNativeApp()) {
       // Quality Gate 1: Accuracy filter (satellite GPS is <= 45m; cellular antennas/WiFi guesses are > 50m up to 100km)
       if (accuracy > 45) {
         console.warn(`[GPS Filter] Ponto descartado: baixa precisão (±${accuracy.toFixed(1)}m > 45m)`);
@@ -1063,7 +1145,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       { enableHighAccuracy: true, maximumAge: 1000, timeout: 5000 }
     );
     return () => navigator.geolocation.clearWatch(watchId);
-  }, [isRecordingGpsTrack]);
+  }, [isRecordingGpsTrack, isTrackPaused]);
 
   // Redraw whenever parameters adapt (wrapped in requestAnimationFrame to prevent state lockups and drop frames on high interactions like pan/pinch)
   useEffect(() => {
@@ -1868,8 +1950,9 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         const px = ptPixel.x - centerPixel.x;
         const py = ptPixel.y - centerPixel.y;
 
+        const isDraggedNode = draggingMeasure?.mode === 'measure_distance' && draggingMeasure.index === idx;
         ctx.beginPath();
-        ctx.arc(px, py, 5, 0, Math.PI * 2);
+        ctx.arc(px, py, isDraggedNode ? 10 : 5, 0, Math.PI * 2);
         ctx.fillStyle = '#2563eb';
         ctx.fill();
         ctx.strokeStyle = '#ffffff';
@@ -1918,8 +2001,9 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         const px = ptPixel.x - centerPixel.x;
         const py = ptPixel.y - centerPixel.y;
 
+        const isDraggedNode = draggingMeasure?.mode === 'measure_area' && draggingMeasure.index === idx;
         ctx.beginPath();
-        ctx.arc(px, py, 5, 0, Math.PI * 2);
+        ctx.arc(px, py, isDraggedNode ? 10 : 5, 0, Math.PI * 2);
         ctx.fillStyle = '#ca8a04';
         ctx.fill();
         ctx.strokeStyle = '#ffffff';
@@ -1948,18 +2032,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         const cx = sumX / areaPoints.length;
         const cy = sumY / areaPoints.length;
 
-        let areaSqKm = 0;
-        const j = areaPoints.length;
-        for (let i = 0; i < j; i++) {
-          const p1 = areaPoints[i];
-          const p2 = areaPoints[(i + 1) % j];
-          const x1 = calculateHaversineDistance({ lat: center.lat, lng: p1.lng }, center) * 1000 * (p1.lng >= center.lng ? 1 : -1);
-          const y1 = calculateHaversineDistance({ lat: p1.lat, lng: center.lng }, center) * 1000 * (p1.lat >= center.lat ? 1 : -1);
-          const x2 = calculateHaversineDistance({ lat: center.lat, lng: p2.lng }, center) * 1000 * (p2.lng >= center.lng ? 1 : -1);
-          const y2 = calculateHaversineDistance({ lat: p2.lat, lng: center.lng }, center) * 1000 * (p2.lat >= center.lat ? 1 : -1);
-          areaSqKm += (x1 * y2 - x2 * y1);
-        }
-        const totalAreaHectares = Math.abs(areaSqKm / 2) / 10000;
+        const totalAreaHectares = polygonAreaHectares(areaPoints);
 
         ctx.save();
         ctx.translate(cx, cy);
@@ -2102,7 +2175,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
     // 5. DRAW COMPASS ACCENT (Static decal)
     ctx.lineWidth = 2;
-  }, [paintCount, dimensions, center, zoom, rotation, activeMapIds, baseMap, kmlLayers, compactLayersVersion, selectedFeature, overlappingFeatures, overlappingIndex, gpsCoords, savedPoints, savedDistances, savedAreas, measurePoints, areaPoints, measuringMode, isRecordingGpsTrack, recordedTrackPoints]);
+  }, [paintCount, dimensions, center, zoom, rotation, activeMapIds, baseMap, kmlLayers, compactLayersVersion, selectedFeature, overlappingFeatures, overlappingIndex, gpsCoords, savedPoints, savedDistances, savedAreas, measurePoints, areaPoints, measuringMode, isRecordingGpsTrack, recordedTrackPoints, draggingMeasure, smoothHeading]);
 
   // Helpers for locating screen coordinate of lat/lng
   const getScreenPos = (lat: number, lng: number) => {
@@ -2350,9 +2423,88 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     const list = findAllFeaturesAt(sx, sy);
     return list.length > 0 ? list[0] : null;
   };
+
+  // Marcador de medição sob o toque (raio generoso para o dedo)
+  const findMeasurePointAt = (sx: number, sy: number): { mode: 'measure_distance' | 'measure_area'; index: number } | null => {
+    if (measuringMode !== 'measure_distance' && measuringMode !== 'measure_area') return null;
+    const points = measuringMode === 'measure_distance' ? measurePoints : areaPoints;
+    let best: { mode: 'measure_distance' | 'measure_area'; index: number } | null = null;
+    let bestDist = 30;
+    points.forEach((pt, index) => {
+      const pos = getScreenPos(pt.lat, pt.lng);
+      const dist = Math.hypot(sx - pos.x, sy - pos.y);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        best = { mode: measuringMode, index };
+      }
+    });
+    return best;
+  };
+
+  // Começa a vigiar o toque sobre um marcador: segurar ~300ms ativa o
+  // arrasto (o mapa não se move); mover antes disso arrasta o mapa.
+  const beginMeasureDragWatch = (clientX: number, clientY: number): boolean => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return false;
+    const hit = findMeasurePointAt(clientX - rect.left, clientY - rect.top);
+    if (!hit) return false;
+    const drag = { ...hit, startX: clientX, startY: clientY, active: false, timer: null as ReturnType<typeof setTimeout> | null };
+    drag.timer = setTimeout(() => {
+      drag.active = true;
+      isDragging.current = false;
+      setDraggingMeasure({ mode: drag.mode, index: drag.index });
+      try { navigator.vibrate?.(30); } catch { /* sem vibração */ }
+    }, 300);
+    measureDragRef.current = drag;
+    return true;
+  };
+
+  // Move o marcador arrastado; distância/área recalculam na hora (painel
+  // e desenho leem os mesmos pontos).
+  const moveMeasureDrag = (clientX: number, clientY: number): boolean => {
+    const drag = measureDragRef.current;
+    if (!drag) return false;
+    if (!drag.active) {
+      if (Math.hypot(clientX - drag.startX, clientY - drag.startY) > 12) {
+        // Moveu antes de segurar: é arrasto do mapa, não do marcador.
+        if (drag.timer) clearTimeout(drag.timer);
+        measureDragRef.current = null;
+        return false;
+      }
+      return true; // aguardando segurar: mapa parado
+    }
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return true;
+    const coord = screenToLatLng(clientX - rect.left, clientY - rect.top);
+    if (drag.mode === 'measure_distance') {
+      setMeasurePoints(prev => moveMeasurePoint(prev, drag.index, coord));
+    } else {
+      setAreaPoints(prev => moveMeasurePoint(prev, drag.index, coord));
+    }
+    return true;
+  };
+
+  // Termina o arrasto; true = toque consumido (não inserir ponto novo).
+  const endMeasureDrag = (): boolean => {
+    const drag = measureDragRef.current;
+    if (!drag) return false;
+    if (drag.timer) clearTimeout(drag.timer);
+    measureDragRef.current = null;
+    setDraggingMeasure(null);
+    return true;
+  };
+
   // Handle Drag / Pan Mouse down
   const handleMouseDown = (e: React.MouseEvent) => {
     if (Date.now() - lastTouchTime.current < 1000) return;
+    requestCompassPermission();
+    if (beginMeasureDragWatch(e.clientX, e.clientY)) {
+      dragStart.current = { x: e.clientX, y: e.clientY };
+      initialCenterPixel.current = latLngToWorldPixel(center.lat, center.lng, zoom);
+      mouseDownTime.current = Date.now();
+      isDragging.current = true;
+      return;
+    }
     isDragging.current = true;
     dragStart.current = { x: e.clientX, y: e.clientY };
     initialCenterPixel.current = latLngToWorldPixel(center.lat, center.lng, zoom);
@@ -2362,6 +2514,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   // Handle Drag / Pan Mouse move
   const handleMouseMove = (e: React.MouseEvent) => {
     if (Date.now() - lastTouchTime.current < 1000) return;
+    if (measureDragRef.current && moveMeasureDrag(e.clientX, e.clientY)) return;
     if (!isDragging.current) return;
     const dx = e.clientX - dragStart.current.x;
     const dy = e.clientY - dragStart.current.y;
@@ -2384,6 +2537,14 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     if (Date.now() - lastTouchTime.current < 1000) {
       isDragging.current = false;
       return;
+    }
+    if (measureDragRef.current) {
+      const wasActive = measureDragRef.current.active;
+      const moved = Math.hypot(e.clientX - dragStart.current.x, e.clientY - dragStart.current.y);
+      endMeasureDrag();
+      isDragging.current = false;
+      // Segurar/arrastar ou tocar num marcador existente não insere ponto.
+      if (wasActive || moved < 12) return;
     }
     if (isDragging.current && e.type === 'mouseup') {
       const duration = Date.now() - mouseDownTime.current;
@@ -2481,12 +2642,15 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   const handleTouchStart = (e: React.TouchEvent) => {
     lastTouchTime.current = Date.now();
     if (e.touches.length === 1) {
+      requestCompassPermission();
+      beginMeasureDragWatch(e.touches[0].clientX, e.touches[0].clientY);
       isDragging.current = true;
       dragStart.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
       initialCenterPixel.current = latLngToWorldPixel(center.lat, center.lng, zoom);
       touchState.current = null;
       touchStartTime.current = Date.now();
     } else if (e.touches.length === 2) {
+      endMeasureDrag();
       isDragging.current = false;
       const t1 = e.touches[0];
       const t2 = e.touches[1];
@@ -2505,6 +2669,10 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   const handleTouchMove = (e: React.TouchEvent) => {
     lastTouchTime.current = Date.now();
+    if (e.touches.length === 1 && measureDragRef.current
+        && moveMeasureDrag(e.touches[0].clientX, e.touches[0].clientY)) {
+      return;
+    }
     if (e.touches.length === 1 && isDragging.current) {
       const touch = e.touches[0];
       const dx = touch.clientX - dragStart.current.x;
@@ -2541,6 +2709,16 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   const handleTouchEnd = (e: React.TouchEvent) => {
     lastTouchTime.current = Date.now();
+    if (measureDragRef.current) {
+      const wasActive = measureDragRef.current.active;
+      const touch0 = e.changedTouches?.[0];
+      const moved = touch0
+        ? Math.hypot(touch0.clientX - dragStart.current.x, touch0.clientY - dragStart.current.y)
+        : 0;
+      endMeasureDrag();
+      isDragging.current = false;
+      if (wasActive || moved < 12) return;
+    }
     if (isDragging.current && e.changedTouches && e.changedTouches.length === 1) {
       const duration = Date.now() - touchStartTime.current;
       const touch = e.changedTouches[0];
@@ -2889,10 +3067,128 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     setRecordedTrackPoints(initialPoints);
     setRecordedTrackDistance(0);
     setTrackName(finalName);
+    setIsTrackPaused(false);
+    setTrackPausedTotalMs(0);
+    setTrackPausedAt(null);
     setIsRecordingGpsTrack(true);
+    // APK: serviço em primeiro plano grava mesmo com a tela bloqueada.
+    // Web: grava enquanto a página estiver aberta (aviso no painel).
+    nativeTrackStart(finalName).catch(err =>
+      console.warn('Serviço de trilha indisponível:', err));
 
     showTemporaryStatus(`Gravação de trilha iniciada: ${finalName}`);
     return true;
+  };
+
+
+  // Sincroniza os pontos gravados pelo serviço Android (inclusive com a
+  // tela bloqueada) para a tela.
+  const syncNativeTrack = async () => {
+    if (!isNativeApp()) return null;
+    try {
+      const native = await nativeTrackGetState();
+      if (native && native.state !== 'idle' && native.points.length > 0) {
+        setRecordedTrackPoints(native.points);
+        setRecordedTrackDistance(polylineDistanceKm(native.points) * 1000);
+        if (native.startTime) setRecordedTrackStartTime(native.startTime);
+        setTrackPausedTotalMs(native.pausedTotalMs ?? 0);
+        setTrackPausedAt(native.pausedAt ?? null);
+        setIsTrackPaused(native.state === 'paused');
+      }
+      return native;
+    } catch (err) {
+      console.warn('Falha ao sincronizar trilha nativa:', err);
+      return null;
+    }
+  };
+
+  useEffect(() => {
+    if (!isRecordingGpsTrack || !isNativeApp()) return;
+    void syncNativeTrack();
+    const id = setInterval(() => { void syncNativeTrack(); }, 3000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void syncNativeTrack();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isRecordingGpsTrack]);
+
+  const pauseTrackRecording = () => {
+    if (nextTrackState(trackState, 'pause') !== 'paused') return;
+    setIsTrackPaused(true);
+    setTrackPausedAt(Date.now());
+    nativeTrackPause().catch(() => {});
+    showTemporaryStatus('Gravação pausada. Toque em Continuar para retomar.');
+  };
+
+  const resumeTrackRecording = () => {
+    if (nextTrackState(trackState, 'resume') !== 'recording') return;
+    if (trackPausedAt) {
+      setTrackPausedTotalMs(prev => prev + (Date.now() - trackPausedAt));
+    }
+    setTrackPausedAt(null);
+    setIsTrackPaused(false);
+    // Não ligar o último ponto de antes da pausa com o próximo salto.
+    lastAcceptedGpsRef.current = null;
+    nativeTrackResume().catch(() => {});
+    showTemporaryStatus('Gravação retomada.');
+  };
+
+  const finishTrackUi = () => {
+    setIsRecordingGpsTrack(false);
+    setIsTrackPaused(false);
+    setTrackPausedAt(null);
+    setTrackPausedTotalMs(0);
+  };
+
+  // Parar e Salvar: busca os pontos do serviço (tela bloqueada) e salva.
+  const saveTrackRecording = async () => {
+    let points = recordedTrackPoints;
+    if (isNativeApp()) {
+      try {
+        const native = await nativeTrackStop();
+        if (native && native.points.length > points.length) points = native.points;
+      } catch (err) {
+        console.warn('Falha ao parar serviço de trilha:', err);
+      }
+    }
+    if (points.length < 2) {
+      showTemporaryStatus('Erro: Coordenadas insuficientes para gerar uma trilha (mínimo 2 pontos).');
+      finishTrackUi();
+      return;
+    }
+    const finalName = trackName || `TRILHA GPS ${savedPoints.filter(pt => pt.isTrack).length + 1}`;
+    const { cleanedPoints, distanceMeters, anomaliesRemoved } = sanitizeTrackPoints(points);
+    const pointsToSave = cleanedPoints.length >= 2 ? cleanedPoints : points;
+    const distToSave = cleanedPoints.length >= 2 ? distanceMeters : recordedTrackDistance;
+    const newTrack: SavedPoint = {
+      id: 'track_' + Date.now(),
+      name: finalName,
+      lat: pointsToSave[0].lat,
+      lng: pointsToSave[0].lng,
+      isTrack: true,
+      points: pointsToSave,
+      distance: distToSave,
+      duration: trackElapsedSeconds({
+        startTime: recordedTrackStartTime, now: Date.now(),
+        pausedTotalMs: trackPausedTotalMs, pausedAt: trackPausedAt,
+      }),
+      createdAt: Date.now(),
+    };
+    setSavedPoints(prev => [newTrack, ...prev]);
+    finishTrackUi();
+    showTemporaryStatus(`Trilha "${finalName}" salva com sucesso!${anomaliesRemoved > 0 ? ` (${anomaliesRemoved} saltos anômalos removidos)` : ''}`);
+  };
+
+  const cancelTrackRecording = () => {
+    if (!window.confirm('Cancelar a gravação? Todos os pontos coletados serão descartados.')) return;
+    nativeTrackCancel().catch(() => {});
+    finishTrackUi();
+    showTemporaryStatus('Gravação cancelada.');
   };
 
   // Keep-Alive background systems: Screen Wake Lock + Web Audio API + HTML5 Audio + Web Worker + MediaSession + Median.co Bridge
@@ -2909,8 +3205,8 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     let activeOsc: OscillatorNode | null = null;
     
     async function startKeepAlive() {
-      if (!isRecordingGpsTrack) return;
-      
+      if (!isRecordingGpsTrack || isTrackPaused) return;
+
       // 1. Request Screen Wake Lock
       if ('wakeLock' in navigator) {
         try {
@@ -3076,7 +3372,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       }
     }
 
-    if (isRecordingGpsTrack) {
+    if (isRecordingGpsTrack && !isTrackPaused) {
       startKeepAlive();
     } else {
       stopKeepAlive();
@@ -3085,7 +3381,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     return () => {
       stopKeepAlive();
     };
-  }, [isRecordingGpsTrack]);
+  }, [isRecordingGpsTrack, isTrackPaused]);
 
   // Handle visibility changes to re-acquire wake lock & trigger immediate position fix upon unlock
   useEffect(() => {
@@ -3116,23 +3412,17 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     };
   }, [isRecordingGpsTrack]);
 
-  // Effect 1: Handle GPS recording time ticking
+  // Tempo da trilha (desconta pausas; imune à suspensão da tela)
   useEffect(() => {
     if (!isRecordingGpsTrack) return;
-
-    const intervalId = setInterval(() => {
-      // Calculate elapsed time based on absolute start time to be completely immune to background thread sleep/throttling
-      if (recordedTrackStartTime) {
-        const elapsed = Math.floor((Date.now() - recordedTrackStartTime) / 1000);
-        setRecordedTrackElapsedTime(elapsed);
-      } else {
-        setRecordedTrackElapsedTime(prev => prev + 1);
-      }
-
-    }, 1000);
-
+    const tick = () => setRecordedTrackElapsedTime(trackElapsedSeconds({
+      startTime: recordedTrackStartTime, now: Date.now(),
+      pausedTotalMs: trackPausedTotalMs, pausedAt: trackPausedAt,
+    }));
+    tick();
+    const intervalId = setInterval(tick, 1000);
     return () => clearInterval(intervalId);
-  }, [isRecordingGpsTrack, recordedTrackStartTime]);
+  }, [isRecordingGpsTrack, recordedTrackStartTime, trackPausedTotalMs, trackPausedAt]);
 
   // Center map on target coordinate
   const centerOnGps = () => {
@@ -4845,18 +5135,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                 featureLengthKm += calculateHaversineDistance(coords[i], next);
               }
               // Area
-              let areaSqKm = 0;
-              const j = coords.length;
-              for (let i = 0; i < j; i++) {
-                const p1 = coords[i];
-                const p2 = coords[(i + 1) % j];
-                const x1 = calculateHaversineDistance({ lat: center.lat, lng: p1.lng }, center) * 1000 * (p1.lng >= center.lng ? 1 : -1);
-                const y1 = calculateHaversineDistance({ lat: p1.lat, lng: center.lng }, center) * 1000 * (p1.lat >= center.lat ? 1 : -1);
-                const x2 = calculateHaversineDistance({ lat: center.lat, lng: p2.lng }, center) * 1000 * (p2.lng >= center.lng ? 1 : -1);
-                const y2 = calculateHaversineDistance({ lat: p2.lat, lng: center.lng }, center) * 1000 * (p2.lat >= center.lat ? 1 : -1);
-                areaSqKm += (x1 * y2 - x2 * y1);
-              }
-              featureAreaHectares = Math.abs(areaSqKm / 2) / 10000;
+              featureAreaHectares = polygonAreaHectares(coords);
             }
           }
 
@@ -5696,8 +5975,69 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           );
         })()}
 
+
+        {/* Controles da trilha sobre o mapa: Pausar / Parar e Salvar / Cancelar */}
+        {isRecordingGpsTrack && (
+          <div
+            className="absolute left-3 right-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom,0px))] z-40 bg-military-800/98 border border-military-750 p-2.5 px-3 rounded-3xl text-military-100 font-mono backdrop-blur-md shadow-2xl flex flex-col gap-1.5"
+            onMouseDown={e => e.stopPropagation()}
+            onMouseUp={e => e.stopPropagation()}
+            onTouchStart={e => e.stopPropagation()}
+            onTouchEnd={e => e.stopPropagation()}
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] uppercase font-black tracking-wider text-red-500 flex items-center gap-1.5">
+                <span className={`w-2 h-2 rounded-full ${isTrackPaused ? 'bg-amber-400' : 'bg-red-500 animate-pulse'}`} />
+                {isTrackPaused ? 'Trilha pausada' : 'Gravando trilha'}{trackName ? ` • ${trackName}` : ''}
+              </span>
+              <span className="text-[10px] font-bold text-military-300">
+                {formatElapsedTime(recordedTrackElapsedTime)} • {formatDistance(recordedTrackDistance)} • {recordedTrackPoints.length} pts
+              </span>
+            </div>
+            {!isNativeApp() && (
+              <p className="text-[9px] text-military-400 font-bold">
+                No navegador, a gravação continua enquanto esta página estiver aberta. No aplicativo instalado, continua mesmo com a tela bloqueada.
+              </p>
+            )}
+            <div className="flex justify-center gap-2">
+              {isTrackPaused ? (
+                <button
+                  onClick={resumeTrackRecording}
+                  className="flex-1 h-10 flex items-center justify-center gap-1.5 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-black uppercase tracking-wider transition-all active:scale-95 cursor-pointer"
+                  type="button"
+                >
+                  <Play className="w-4 h-4" /> Continuar
+                </button>
+              ) : (
+                <button
+                  onClick={pauseTrackRecording}
+                  className="flex-1 h-10 flex items-center justify-center gap-1.5 rounded-full bg-amber-500 hover:bg-amber-400 text-white text-[10px] font-black uppercase tracking-wider transition-all active:scale-95 cursor-pointer"
+                  type="button"
+                >
+                  <Pause className="w-4 h-4" /> Pausar
+                </button>
+              )}
+              <button
+                onClick={() => { void saveTrackRecording(); }}
+                className="flex-1 h-10 flex items-center justify-center gap-1.5 rounded-full bg-[#14707f] hover:bg-[#123c4d] text-white text-[10px] font-black uppercase tracking-wider transition-all active:scale-95 cursor-pointer"
+                type="button"
+              >
+                <Save className="w-4 h-4" /> Parar e Salvar
+              </button>
+              <button
+                onClick={cancelTrackRecording}
+                className="flex-1 h-10 flex items-center justify-center gap-1.5 rounded-full bg-military-900 hover:bg-red-950/40 border border-military-750 text-military-300 hover:text-red-400 text-[10px] font-black uppercase tracking-wider transition-all active:scale-95 cursor-pointer"
+                type="button"
+              >
+                <X className="w-4 h-4" /> Cancelar
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Painel de medição compacto na parte inferior (cobre o campo MIRA) */}
-        {(measuringMode === 'measure_distance' || measuringMode === 'measure_area') && (
+        {!isRecordingGpsTrack && (measuringMode === 'measure_distance' || measuringMode === 'measure_area') && (
           <div 
             className="absolute left-3 right-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom,0px))] z-40 bg-military-800/98 border border-military-750 p-2.5 px-3 rounded-3xl text-military-100 font-mono backdrop-blur-md shadow-2xl flex flex-col gap-1.5"
             onMouseDown={e => e.stopPropagation()}
@@ -5708,6 +6048,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           >
             <div className="flex items-center justify-between border-b border-military-700/60 pb-1.5">
               <span className="text-[10px] uppercase font-black tracking-wider text-sky-700 flex items-center gap-1.5">
+                {/* dica de ajuste fica no rodapé do painel */}
                 <span className="w-2 h-2 rounded-full bg-blue-400 animate-pulse" />
                 {measuringMode === 'measure_distance' ? 'MODO DE MEDIÇÃO : DISTÂNCIA' : 'MODO DE MEDIÇÃO : ÁREA (HA)'}
               </span>
@@ -5716,6 +6057,10 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                   setMeasuringMode('none');
                   setMeasurePoints([]);
                   setAreaPoints([]);
+                  setEditingSavedDistanceId(null);
+                  setEditingSavedAreaId(null);
+                  setEditingSavedDistanceId(null);
+                  setEditingSavedAreaId(null);
                 }}
                 className="p-1 hover:bg-military-800 rounded text-military-400 hover:text-white transition-colors cursor-pointer"
                 title="Sair da Medição"
@@ -5736,31 +6081,17 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                 <span className="text-[10px] text-military-300 uppercase tracking-widest font-black">Resultado Total</span>
                 <span className="font-extrabold text-emerald-600 text-lg tracking-tight leading-tight">
                   {measuringMode === 'measure_distance' ? (() => {
-                    let total = 0;
-                    for (let i = 1; i < measurePoints.length; i++) {
-                      total += calculateHaversineDistance(measurePoints[i-1], measurePoints[i]);
-                    }
-                    return `${total.toFixed(2)} km`;
+                    return `${polylineDistanceKm(measurePoints).toFixed(2)} km`;
                   })() : (() => {
                     if (areaPoints.length < 3) return 'Poucos Vértices';
-                    let areaSqKm = 0;
-                    const j = areaPoints.length;
-                    for (let i = 0; i < j; i++) {
-                      const p1 = areaPoints[i];
-                      const p2 = areaPoints[(i + 1) % j];
-                      const x1 = calculateHaversineDistance({ lat: center.lat, lng: p1.lng }, center) * 1000 * (p1.lng >= center.lng ? 1 : -1);
-                      const y1 = calculateHaversineDistance({ lat: p1.lat, lng: center.lng }, center) * 1000 * (p1.lat >= center.lat ? 1 : -1);
-                      const x2 = calculateHaversineDistance({ lat: center.lat, lng: p2.lng }, center) * 1000 * (p2.lng >= center.lng ? 1 : -1);
-                      const y2 = calculateHaversineDistance({ lat: p2.lat, lng: center.lng }, center) * 1000 * (p2.lat >= center.lat ? 1 : -1);
-                      areaSqKm += (x1 * y2 - x2 * y1);
-                    }
-                    return `${(Math.abs(areaSqKm / 2) / 10000).toFixed(2)} ha`;
+                    return `${polygonAreaHectares(areaPoints).toFixed(2)} ha`;
                   })()}
                 </span>
               </div>
             </div>
 
 
+            <p className="text-[9px] text-military-400 font-bold">Toque para inserir • segure um marcador e arraste para ajustar a posição</p>
             <div className="flex justify-center gap-3">
               <button
                 onClick={() => {
@@ -5794,19 +6125,22 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                       showTemporaryStatus("São necessários pelo menos 2 pontos para obter uma distância.");
                       return;
                     }
-                    let total = 0;
-                    for (let i = 1; i < measurePoints.length; i++) {
-                      total += calculateHaversineDistance(measurePoints[i-1], measurePoints[i]);
+                    const total = polylineDistanceKm(measurePoints);
+                    if (editingSavedDistanceId) {
+                      setSavedDistances(prev => prev.map(item => item.id === editingSavedDistanceId
+                        ? { ...item, points: [...measurePoints], distance: total }
+                        : item));
+                      setEditingSavedDistanceId(null);
+                    } else {
+                      const newDistance: SavedDistance = {
+                        id: `dist_${Date.now()}`,
+                        name: `Trajeto ${savedDistances.length + 1}`,
+                        points: [...measurePoints],
+                        distance: total,
+                        createdAt: Date.now()
+                      };
+                      setSavedDistances(prev => [...prev, newDistance]);
                     }
-                    const newId = `dist_${Date.now()}`;
-                    const newDistance: SavedDistance = {
-                      id: newId,
-                      name: `Trajeto ${savedDistances.length + 1}`,
-                      points: [...measurePoints],
-                      distance: total,
-                      createdAt: Date.now()
-                    };
-                    setSavedDistances(prev => [...prev, newDistance]);
                     setMeasurePoints([]);
                     setMeasuringMode('none');
                     showTemporaryStatus("Medição de distância salva!");
@@ -5815,27 +6149,22 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                       showTemporaryStatus("São necessários pelo menos 3 vértices para obter uma área.");
                       return;
                     }
-                    let areaSqKm = 0;
-                    const j = areaPoints.length;
-                    for (let i = 0; i < j; i++) {
-                      const p1 = areaPoints[i];
-                      const p2 = areaPoints[(i + 1) % j];
-                      const x1 = calculateHaversineDistance({ lat: center.lat, lng: p1.lng }, center) * 1000 * (p1.lng >= center.lng ? 1 : -1);
-                      const y1 = calculateHaversineDistance({ lat: p1.lat, lng: center.lng }, center) * 1000 * (p1.lat >= center.lat ? 1 : -1);
-                      const x2 = calculateHaversineDistance({ lat: center.lat, lng: p2.lng }, center) * 1000 * (p2.lng >= center.lng ? 1 : -1);
-                      const y2 = calculateHaversineDistance({ lat: p2.lat, lng: center.lng }, center) * 1000 * (p2.lat >= center.lat ? 1 : -1);
-                      areaSqKm += (x1 * y2 - x2 * y1);
+                    const totalAreaHectares = polygonAreaHectares(areaPoints);
+                    if (editingSavedAreaId) {
+                      setSavedAreas(prev => prev.map(item => item.id === editingSavedAreaId
+                        ? { ...item, points: [...areaPoints], area: totalAreaHectares }
+                        : item));
+                      setEditingSavedAreaId(null);
+                    } else {
+                      const newArea: SavedArea = {
+                        id: `area_${Date.now()}`,
+                        name: `Área ${savedAreas.length + 1}`,
+                        points: [...areaPoints],
+                        area: totalAreaHectares,
+                        createdAt: Date.now()
+                      };
+                      setSavedAreas(prev => [...prev, newArea]);
                     }
-                    const totalAreaHectares = Math.abs(areaSqKm / 2) / 10000;
-                    const newId = `area_${Date.now()}`;
-                    const newArea: SavedArea = {
-                      id: newId,
-                      name: `Área ${savedAreas.length + 1}`,
-                      points: [...areaPoints],
-                      area: totalAreaHectares,
-                      createdAt: Date.now()
-                    };
-                    setSavedAreas(prev => [...prev, newArea]);
                     setAreaPoints([]);
                     setMeasuringMode('none');
                     showTemporaryStatus("Medição de área salva!");
@@ -5853,6 +6182,10 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                   setMeasuringMode('none');
                   setMeasurePoints([]);
                   setAreaPoints([]);
+                  setEditingSavedDistanceId(null);
+                  setEditingSavedAreaId(null);
+                  setEditingSavedDistanceId(null);
+                  setEditingSavedAreaId(null);
                 }}
                 className="flex-1 h-9 flex items-center justify-center gap-1.5 rounded-full bg-[#14707f] hover:bg-[#123c4d] text-white text-[10px] font-black uppercase tracking-wider transition-all active:scale-95 cursor-pointer"
                 title="Concluir Medição"
@@ -6952,6 +7285,19 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                               {/* expanded action links in line with Hamburger menu */}
                               {expandedDistanceMenuId === sd.id && (
                                 <div className="grid grid-cols-4 gap-1.5 border-t border-military-800/80 pt-2.5 mt-2.5 animate-fadeIn">
+                                  <button
+                                    onClick={() => {
+                                      setMeasurePoints(sd.points.map(pt => ({ lat: pt.lat, lng: pt.lng })));
+                                      setEditingSavedDistanceId(sd.id);
+                                      setMeasuringMode('measure_distance');
+                                      setIsMenuOpen(false);
+                                      if (sd.points.length > 0) setCenter({ lat: sd.points[0].lat, lng: sd.points[0].lng });
+                                      showTemporaryStatus('Segure um marcador e arraste para ajustar; depois toque em Salvar.');
+                                    }}
+                                    className="col-span-4 flex items-center justify-center gap-1.5 py-2 rounded-lg bg-[#14707f] text-white font-mono text-[9px] font-black uppercase tracking-wider transition-all cursor-pointer"
+                                  >
+                                    Ajustar pontos no mapa
+                                  </button>
                                   {editingDistanceId === sd.id ? (
                                     <div className="col-span-4 flex flex-col gap-1.5 p-1 bg-military-900 rounded-lg">
                                       <span className="font-mono text-[7px] text-military-400 uppercase font-black tracking-wider px-1">Renomear Trajeto:</span>
@@ -7130,6 +7476,19 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                               {/* expanded action links for Area */}
                               {expandedAreaMenuId === sa.id && (
                                 <div className="grid grid-cols-4 gap-1.5 border-t border-military-800/80 pt-2.5 mt-2.5 animate-fadeIn">
+                                  <button
+                                    onClick={() => {
+                                      setAreaPoints(sa.points.map(pt => ({ lat: pt.lat, lng: pt.lng })));
+                                      setEditingSavedAreaId(sa.id);
+                                      setMeasuringMode('measure_area');
+                                      setIsMenuOpen(false);
+                                      if (sa.points.length > 0) setCenter({ lat: sa.points[0].lat, lng: sa.points[0].lng });
+                                      showTemporaryStatus('Segure um vértice e arraste para ajustar; depois toque em Salvar.');
+                                    }}
+                                    className="col-span-4 flex items-center justify-center gap-1.5 py-2 rounded-lg bg-[#14707f] text-white font-mono text-[9px] font-black uppercase tracking-wider transition-all cursor-pointer"
+                                  >
+                                    Ajustar pontos no mapa
+                                  </button>
                                   {editingAreaId === sa.id ? (
                                     <div className="col-span-4 flex flex-col gap-1.5 p-1 bg-military-900 rounded-lg">
                                       <span className="font-mono text-[7px] text-military-400 uppercase font-black tracking-wider px-1">Renomear Área:</span>
@@ -7269,32 +7628,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                           </div>
 
                           <button
-                            onClick={() => {
-                              if (recordedTrackPoints.length < 2) {
-                                showTemporaryStatus("Erro: Coordenadas insuficientes para gerar uma trilha (mínimo 2 pontos).");
-                                setIsRecordingGpsTrack(false);
-                                return;
-                              }
-                              const finalName = trackName || `TRILHA GPS ${savedPoints.filter(p => p.isTrack).length + 1}`;
-                              const { cleanedPoints, distanceMeters, anomaliesRemoved } = sanitizeTrackPoints(recordedTrackPoints);
-                              const pointsToSave = cleanedPoints.length >= 2 ? cleanedPoints : recordedTrackPoints;
-                              const distToSave = cleanedPoints.length >= 2 ? distanceMeters : recordedTrackDistance;
-
-                              const newTrack: SavedPoint = {
-                                id: 'track_' + Date.now(),
-                                name: finalName,
-                                lat: pointsToSave[0].lat,
-                                lng: pointsToSave[0].lng,
-                                isTrack: true,
-                                points: pointsToSave,
-                                distance: distToSave,
-                                duration: recordedTrackElapsedTime,
-                                createdAt: Date.now()
-                              };
-                              setSavedPoints(prev => [newTrack, ...prev]);
-                              setIsRecordingGpsTrack(false);
-                              showTemporaryStatus(`Trilha "${finalName}" salva com sucesso!${anomaliesRemoved > 0 ? ` (${anomaliesRemoved} saltos anômalos removidos)` : ''}`);
-                            }}
+                            onClick={() => { void saveTrackRecording(); }}
                             className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 border border-emerald-500 text-white font-sans text-[11px] font-black uppercase rounded-xl tracking-wider shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
                           >
                             <Save className="w-3.5 h-3.5" />
@@ -7302,12 +7636,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                           </button>
 
                           <button
-                            onClick={() => {
-                              if (window.confirm("Deseja realmente descartar a gravação atual? Todos os pontos coletados serão perdidos.")) {
-                                setIsRecordingGpsTrack(false);
-                                showTemporaryStatus("Gravação descartada.");
-                              }
-                            }}
+                            onClick={cancelTrackRecording}
                             className="w-full py-2 bg-military-800 hover:bg-red-950/30 border border-military-750 hover:border-red-900/50 text-military-400 hover:text-red-400 font-sans text-[9px] font-black uppercase rounded-xl tracking-wider transition-all cursor-pointer"
                           >
                             DESCARTAR GRAVAÇÃO
@@ -7517,202 +7846,378 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
             </div>
           )}
 
-          {activeTab === 'pontos' && (
+          {activeTab === 'pontos' && (() => {
+            // Lista única de itens salvos: pontos/marcadores e trilhas
+            // (savedPoints), distâncias (savedDistances) e áreas
+            // (savedAreas) — mesmas fontes das outras abas, sem
+            // duplicar dados nem mudar o armazenamento.
+            const allSavedItems = buildSavedItems(savedPoints, savedDistances, savedAreas);
+            const savedItemCounts = countSavedItemsByKind(allSavedItems);
+            const visibleSavedItems = filterSavedItems(allSavedItems, savedItemsFilter);
+
+            const firstCoordOf = (entry: SavedItemEntry): { lat: number; lng: number } | null => {
+              if (entry.kind === 'ponto') return { lat: entry.item.lat, lng: entry.item.lng };
+              const first = entry.item.points && entry.item.points.length > 0 ? entry.item.points[0] : null;
+              if (first) return { lat: first.lat, lng: first.lng };
+              return entry.kind === 'trilha' ? { lat: entry.item.lat, lng: entry.item.lng } : null;
+            };
+
+            const goToSavedItem = (entry: SavedItemEntry) => {
+              const coord = firstCoordOf(entry);
+              if (!coord) return;
+              setCenter(coord);
+              setZoom(entry.kind === 'distancia' || entry.kind === 'area' ? 15 : 14);
+              setIsMenuOpen(false); // Close slider to let user view
+              showTemporaryStatus(`Centrado em: ${entry.name}`);
+            };
+
+            const copySavedItem = (entry: SavedItemEntry) => {
+              let text = '';
+              if (entry.kind === 'ponto') {
+                const pt = entry.item;
+                text = `Marcador: ${pt.name} | Coordenadas: Lat ${decimalToDMS(pt.lat, 'lat')}, Lng ${decimalToDMS(pt.lng, 'lng')} (DEC: ${pt.lat.toFixed(6)}, ${pt.lng.toFixed(6)})`;
+              } else if (entry.kind === 'trilha') {
+                const track = entry.item;
+                text = `${track.name} | Total: ${((track.distance || 0) / 1000).toFixed(2)} km | Duração: ${formatElapsedTime(track.duration || 0)} | Pontos: ${track.points?.map((p, idx) => `P${idx + 1}: [${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}]`).join(' -> ')}`;
+              } else if (entry.kind === 'distancia') {
+                const sd = entry.item;
+                text = `${sd.name} | Total: ${sd.distance.toFixed(2)} km | Coordenadas: ${sd.points.map((p, idx) => `P${idx + 1}: [${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}]`).join(' -> ')}`;
+              } else {
+                const sa = entry.item;
+                text = `${sa.name} | Tamanho: ${sa.area.toFixed(2)} ha | Vértices: ${sa.points.map((p, idx) => `V${idx + 1}: [${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}]`).join(' -> ')}`;
+              }
+              navigator.clipboard.writeText(text);
+              showTemporaryStatus(`Informações de "${entry.name}" copiadas!`);
+            };
+
+            const deleteSavedItem = (entry: SavedItemEntry) => {
+              if (entry.kind === 'ponto' || entry.kind === 'trilha') {
+                setSavedPoints(prev => prev.filter(p => p.id !== entry.item.id));
+              } else if (entry.kind === 'distancia') {
+                setSavedDistances(prev => prev.filter(x => x.id !== entry.item.id));
+              } else {
+                setSavedAreas(prev => prev.filter(x => x.id !== entry.item.id));
+              }
+              setConfirmingDeleteSavedItemId(null);
+              setExpandedSavedItemId(null);
+              showTemporaryStatus(`${SAVED_ITEM_KIND_LABEL[entry.kind]} "${entry.name}" excluído.`);
+            };
+
+            const kindIcon = (kind: SavedItemKind) => {
+              if (kind === 'ponto') return <MapPin className="w-4 h-4" />;
+              if (kind === 'distancia') return <Route className="w-4 h-4" />;
+              if (kind === 'area') return <Maximize2 className="w-4 h-4" />;
+              return <Navigation className="w-4 h-4" />;
+            };
+            const kindBadgeClass = (kind: SavedItemKind) => {
+              if (kind === 'ponto') return 'bg-military-900 border-military-750 text-military-300';
+              if (kind === 'distancia') return 'bg-emerald-100 border-emerald-200 text-emerald-700';
+              if (kind === 'area') return 'bg-sky-100 border-sky-200 text-sky-700';
+              return 'bg-teal-100 border-teal-200 text-teal-700';
+            };
+
+            const actionButtonClass = "flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white cursor-pointer";
+            const actionLabelClass = "font-mono text-[7.5px] uppercase tracking-wide";
+
+            return (
             <div className="space-y-4">
               <div className="flex items-center justify-between border-b border-military-800 pb-2">
-                <span className="font-mono text-[9px] text-military-400 uppercase tracking-widest font-black">MARCADORES REGISTRADOS</span>
+                <span className="font-mono text-[9px] text-military-400 uppercase tracking-widest font-black">ITENS SALVOS</span>
                 <span className="font-mono text-[8.5px] text-sky-700 bg-blue-900/30 border border-blue-800/50 px-2 py-0.5 rounded-full uppercase font-bold">
-                  {savedPoints.length} total
+                  {allSavedItems.length} total
                 </span>
               </div>
 
-              {/* Saved points list layout resembling Screenshot 3 */}
-              <div className="space-y-2.5 max-h-[380px] overflow-y-auto pr-1">
-                {savedPoints.length === 0 ? (
+              {/* Filtro simples por tipo */}
+              <div className="flex flex-wrap gap-1.5">
+                {SAVED_ITEM_FILTERS.map(filter => (
+                  <button
+                    key={filter.value}
+                    onClick={() => setSavedItemsFilter(filter.value)}
+                    className={`px-2.5 py-1 rounded-full border font-mono text-[8.5px] font-black uppercase tracking-wider transition-all cursor-pointer ${savedItemsFilter === filter.value ? 'bg-[#14707f] border-[#14707f] text-white' : 'bg-military-800 border-military-750 text-military-350 hover:border-military-500'}`}
+                  >
+                    {filter.label} ({savedItemCounts[filter.value]})
+                  </button>
+                ))}
+              </div>
+
+              <div className="space-y-2.5">
+                {visibleSavedItems.length === 0 ? (
                   <div className="text-center p-6 border border-military-800/50 border-dashed rounded-xl bg-military-800/10">
                     <MapPin className="w-8 h-8 text-military-600 mx-auto mb-2 opacity-50" />
-                    <p className="font-mono text-[9px] text-military-400 tracking-wider">NENHUM MARCADOR GRAVADO</p>
-                    <p className="font-mono text-[8px] text-military-500 mt-1 uppercase">Vá na aba "Recursos" para adicionar</p>
+                    {allSavedItems.length === 0 ? (
+                      <>
+                        <p className="font-mono text-[9px] text-military-400 tracking-wider">NENHUM ITEM SALVO</p>
+                        <p className="font-mono text-[8px] text-military-500 mt-1 uppercase">Pontos, distâncias, áreas e trilhas salvos aparecem aqui. Vá na aba "Recursos" para criar</p>
+                      </>
+                    ) : (
+                      <>
+                        <p className="font-mono text-[9px] text-military-400 tracking-wider">NENHUM ITEM DESTE TIPO</p>
+                        <p className="font-mono text-[8px] text-military-500 mt-1 uppercase">Toque em "Todos" para ver os {allSavedItems.length} itens salvos</p>
+                      </>
+                    )}
                   </div>
                 ) : (
-                  savedPoints.map(pt => {
-                    const isTrackItem = pt.isTrack;
-                    const firstPt = pt.points && pt.points.length > 0 ? pt.points[0] : { lat: pt.lat, lng: pt.lng };
+                  visibleSavedItems.map(entry => {
+                    const isExpanded = expandedSavedItemId === entry.key;
+                    const isConfirmingDelete = confirmingDeleteSavedItemId === entry.key;
+                    const dateLabel = formatSavedItemDate(entry.createdAt);
+                    const isRenaming = (entry.kind === 'distancia' && editingDistanceId === entry.item.id)
+                      || (entry.kind === 'area' && editingAreaId === entry.item.id)
+                      || (entry.kind === 'trilha' && editingTrackId === entry.item.id);
+
+                    const saveRename = () => {
+                      const newName = editItemName.trim();
+                      if (!newName) return;
+                      if (entry.kind === 'distancia') {
+                        setSavedDistances(prev => prev.map(item => item.id === entry.item.id ? { ...item, name: newName } : item));
+                        setEditingDistanceId(null);
+                      } else if (entry.kind === 'area') {
+                        setSavedAreas(prev => prev.map(item => item.id === entry.item.id ? { ...item, name: newName } : item));
+                        setEditingAreaId(null);
+                      } else if (entry.kind === 'trilha') {
+                        setSavedPoints(prev => prev.map(item => item.id === entry.item.id ? { ...item, name: newName } : item));
+                        setEditingTrackId(null);
+                      }
+                      showTemporaryStatus("Nome atualizado!");
+                    };
+                    const cancelRename = () => {
+                      setEditingDistanceId(null);
+                      setEditingAreaId(null);
+                      setEditingTrackId(null);
+                    };
 
                     return (
-                      <div 
-                        key={pt.id} 
-                        className={`flex flex-col border rounded-xl p-3 transition-all ${editingPointId === pt.id ? 'border-emerald-500 bg-emerald-950/20' : 'border-military-750 bg-military-800 hover:border-military-500 hover:shadow-sm'}`}
+                      <div
+                        key={entry.key}
+                        className={`flex flex-col border rounded-xl p-3 transition-all ${entry.kind === 'ponto' && editingPointId === entry.item.id ? 'border-emerald-500 bg-emerald-950/20' : 'border-military-750 bg-military-800 hover:border-military-500 hover:shadow-sm'}`}
                       >
-                        {/* Base Point/Track details */}
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-3 truncate max-w-[75%]">
-                            {/* Left Icon Badge based on element type */}
-                            {isTrackItem ? (
-                              <div className="w-9 h-9 rounded-xl bg-sky-100 border border-sky-200 flex items-center justify-center text-[#14707f] shrink-0" title="Trilha GPS">
-                                <Route className="w-4 h-4 text-[#14707f]" />
-                              </div>
-                            ) : (
-                              <div className="w-9 h-9 rounded-xl bg-military-900 border border-military-750 flex items-center justify-center text-military-300 shrink-0" title="Ponto Marcador">
-                                <MapPin className="w-4 h-4 text-military-300 fill-military-300/10" />
-                              </div>
-                            )}
-                            
+                            <div className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${kindBadgeClass(entry.kind)}`} title={SAVED_ITEM_KIND_LABEL[entry.kind]}>
+                              {kindIcon(entry.kind)}
+                            </div>
+
                             <div className="flex flex-col truncate">
-                              <span className="font-sans text-[11px] uppercase font-black text-military-100 tracking-wide truncate">
-                                {pt.name}
-                              </span>
-                              
-                              {isTrackItem ? (
-                                <div className="flex flex-col gap-0.5 mt-1 font-mono text-[8.5px] text-military-400">
-                                  <div className="flex items-center gap-1">
-                                    <span className="text-[7px] font-black text-[#14707f] uppercase bg-purple-950/40 border border-purple-900/50 px-1 py-0.2 rounded">DIST</span>
-                                    <span>{formatDistance(pt.distance || 0)}</span>
-                                  </div>
-                                  <div className="flex items-center gap-1">
-                                    <span className="text-[7px] font-black text-[#14707f] uppercase bg-purple-950/40 border border-purple-900/50 px-1 py-0.2 rounded">TEMPO</span>
-                                    <span>{formatElapsedTime(pt.duration || 0)}</span>
-                                  </div>
-                                  <div className="flex items-center gap-1">
-                                    <span className="text-[7px] font-black text-[#14707f] uppercase bg-purple-950/40 border border-purple-900/50 px-1 py-0.2 rounded">PTS</span>
-                                    <span>{pt.points ? pt.points.length : 0} coordenadas</span>
-                                  </div>
-                                </div>
-                              ) : (
-                                <>
-                                  <div className="flex items-center gap-1.5 mt-0.5 font-mono text-[8.5px] text-military-450">
-                                    <span className="bg-military-900 border border-military-750 px-1 py-0.2 rounded text-[7.5px] font-black text-military-400 uppercase">Lat</span>
-                                    <span>{decimalToDMS(pt.lat, 'lat')}</span>
-                                  </div>
-                                  <div className="flex items-center gap-1.5 mt-0.5 font-mono text-[8.5px] text-military-450">
-                                    <span className="bg-military-900 border border-military-750 px-1 py-0.2 rounded text-[7.5px] font-black text-military-400 uppercase">Long</span>
-                                    <span>{decimalToDMS(pt.lng, 'lng')}</span>
-                                  </div>
-                                </>
+                              <div className="flex items-center gap-1.5 truncate">
+                                <span className={`font-mono text-[7px] font-black uppercase px-1 py-0.2 rounded border shrink-0 ${kindBadgeClass(entry.kind)}`}>
+                                  {SAVED_ITEM_KIND_LABEL[entry.kind]}
+                                </span>
+                                <span className="font-sans text-[11px] uppercase font-black text-military-100 tracking-wide truncate">
+                                  {entry.name}
+                                </span>
+                              </div>
+
+                              <div className="font-mono text-[8.5px] text-military-450 mt-1 leading-snug">
+                                {entry.kind === 'ponto' && (
+                                  <span>Lat {decimalToDMS(entry.item.lat, 'lat')} &bull; Long {decimalToDMS(entry.item.lng, 'lng')}</span>
+                                )}
+                                {entry.kind === 'distancia' && (
+                                  <span>{entry.item.distance.toFixed(2)} km &bull; {entry.item.points.length} pts</span>
+                                )}
+                                {entry.kind === 'area' && (
+                                  <span>{entry.item.area.toFixed(2)} ha &bull; {entry.item.points.length} vértices</span>
+                                )}
+                                {entry.kind === 'trilha' && (
+                                  <span>{formatDistance(entry.item.distance || 0)} &bull; {formatElapsedTime(entry.item.duration || 0)} &bull; {entry.item.points ? entry.item.points.length : 0} pts</span>
+                                )}
+                              </div>
+                              {dateLabel && (
+                                <div className="font-mono text-[8px] text-military-500 mt-0.5">{dateLabel}</div>
                               )}
                             </div>
                           </div>
 
-                          {/* Fast Fly To and Expansion Controls */}
                           <div className="flex items-center gap-2 shrink-0">
-                            {/* Centrar (IR) Pill Badge */}
                             <button
-                              onClick={() => {
-                                setCenter({ lat: firstPt.lat, lng: firstPt.lng });
-                                setZoom(14);
-                                setIsMenuOpen(false); // Close slider to let user view
-                                showTemporaryStatus(`Centrado em: ${pt.name}`);
-                              }}
+                              onClick={() => goToSavedItem(entry)}
                               className="px-2.5 py-1 bg-military-900 border border-military-750 hover:bg-[#14707f] hover:text-white hover:border-blue-600 text-military-350 text-[9px] font-black rounded-lg uppercase tracking-wider transition-all cursor-pointer"
                               title="Ir ao local"
                             >
                               Ir
                             </button>
-                            
-                            {/* Options Hamburger */}
                             <button
-                              onClick={() => setExpandedPointMenuId(expandedPointMenuId === pt.id ? null : pt.id)}
-                              className={`p-1.5 rounded-lg border transition-all cursor-pointer ${expandedPointMenuId === pt.id ? 'bg-military-950 text-military-100 border-military-600' : 'text-military-400 hover:text-military-200 hover:bg-military-900 border-transparent'}`}
-                              title="Ações do Ponto"
+                              onClick={() => {
+                                setExpandedSavedItemId(isExpanded ? null : entry.key);
+                                setConfirmingDeleteSavedItemId(null);
+                              }}
+                              className={`p-1.5 rounded-lg border transition-all cursor-pointer ${isExpanded ? 'bg-military-950 text-military-100 border-military-600' : 'text-military-400 hover:text-military-200 hover:bg-military-900 border-transparent'}`}
+                              title="Ações do item"
                             >
                               <Menu className="w-3.5 h-3.5" />
                             </button>
                           </div>
                         </div>
 
-                        {/* Expansible Actions Menu mimicking Screenshot 3 */}
-                        {expandedPointMenuId === pt.id && (
-                          <div className={`grid ${isTrackItem ? 'grid-cols-5' : 'grid-cols-4'} gap-1.5 border-t border-military-800/80 pt-2.5 mt-2.5 animate-fadeIn`}>
-                            {/* Option 1: Visualizar */}
-                            <button
-                              onClick={() => {
-                                setCenter({ lat: firstPt.lat, lng: firstPt.lng });
-                                setZoom(14);
-                                setIsMenuOpen(false);
-                              }}
-                              className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white"
-                              title="Visualizar no mapa"
-                            >
-                              <Eye className="w-3.5 h-3.5 text-sky-700 mb-0.5" />
-                              <span className="font-mono text-[7.5px] uppercase tracking-wide">Olhar</span>
-                            </button>
-
-                            {/* Option 2: Editar */}
-                            <button
-                              onClick={() => {
-                                setPointName(pt.name);
-                                setEditingPointId(pt.id);
-                                setMeasuringMode('add_point');
-                                setCenter({ lat: firstPt.lat, lng: firstPt.lng });
-                                if (!isTrackItem) {
-                                  syncDMSFromLatLng(pt.lat, pt.lng);
-                                }
-                                setIsMenuOpen(false); // Let them edit in coords box
-                              }}
-                              className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white"
-                              title={isTrackItem ? "Renomear Trilha" : "Editar coordenadas ou nome"}
-                            >
-                              <Pencil className="w-3.5 h-3.5 text-emerald-400 mb-0.5" />
-                              <span className="font-mono text-[7.5px] uppercase tracking-wide">Editar</span>
-                            </button>
-
-                            {/* Option 3: Limpar GPS (apenas para trilhas) */}
-                            {isTrackItem && (
+                        {isExpanded && (
+                          <div className={`grid ${entry.kind === 'trilha' ? 'grid-cols-3' : 'grid-cols-4'} gap-1.5 border-t border-military-800/80 pt-2.5 mt-2.5 animate-fadeIn`}>
+                            {(entry.kind === 'distancia' || entry.kind === 'area') && (
                               <button
                                 onClick={() => {
-                                  if (pt.points && pt.points.length > 1) {
-                                    const { cleanedPoints, distanceMeters, anomaliesRemoved } = sanitizeTrackPoints(pt.points);
-                                    if (anomaliesRemoved > 0) {
-                                      setSavedPoints(prev => prev.map(item => item.id === pt.id ? {
-                                        ...item,
-                                        points: cleanedPoints,
-                                        distance: distanceMeters
-                                      } : item));
-                                      showTemporaryStatus(`Trilha corrigida! ${anomaliesRemoved} salto(s) removido(s). Nova distância: ${formatDistance(distanceMeters)}.`);
-                                    } else {
-                                      showTemporaryStatus("Trilha validada: nenhum salto ou anomalia encontrado.");
-                                    }
+                                  if (entry.kind === 'distancia') {
+                                    setMeasurePoints(entry.item.points.map(pt => ({ lat: pt.lat, lng: pt.lng })));
+                                    setEditingSavedDistanceId(entry.item.id);
+                                    setMeasuringMode('measure_distance');
+                                    showTemporaryStatus('Segure um marcador e arraste para ajustar; depois toque em Salvar.');
+                                  } else {
+                                    setAreaPoints(entry.item.points.map(pt => ({ lat: pt.lat, lng: pt.lng })));
+                                    setEditingSavedAreaId(entry.item.id);
+                                    setMeasuringMode('measure_area');
+                                    showTemporaryStatus('Segure um vértice e arraste para ajustar; depois toque em Salvar.');
                                   }
+                                  setIsMenuOpen(false);
+                                  const coord = firstCoordOf(entry);
+                                  if (coord) setCenter(coord);
                                 }}
-                                className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-emerald-600 transition-all text-military-300 hover:text-emerald-400"
-                                title="Limpar saltos anômalos de GPS"
+                                className="col-span-full flex items-center justify-center gap-1.5 py-2 rounded-lg bg-[#14707f] text-white font-mono text-[9px] font-black uppercase tracking-wider transition-all cursor-pointer"
                               >
-                                <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 mb-0.5" />
-                                <span className="font-mono text-[7.5px] uppercase tracking-wide">Limpar</span>
+                                Ajustar pontos no mapa
                               </button>
                             )}
 
-                            {/* Option 4: Compartilhar */}
-                            <button
-                              onClick={() => {
-                                let clipboardText = "";
-                                if (isTrackItem) {
-                                  clipboardText = `Trilha GPS: ${pt.name} | Distância: ${formatDistance(pt.distance || 0)} | Tempo: ${formatElapsedTime(pt.duration || 0)} | Pontos: ${pt.points ? pt.points.length : 0}`;
-                                } else {
-                                  clipboardText = `Marcador: ${pt.name} | Coordenadas: Lat ${decimalToDMS(pt.lat, 'lat')}, Lng ${decimalToDMS(pt.lng, 'lng')} (DEC: ${pt.lat.toFixed(6)}, ${pt.lng.toFixed(6)})`;
-                                }
-                                navigator.clipboard.writeText(clipboardText);
-                                showTemporaryStatus(`Informações de "${pt.name}" copiadas!`);
-                              }}
-                              className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white"
-                              title="Copiar informações"
-                            >
-                              <Share2 className="w-3.5 h-3.5 text-emerald-400 mb-0.5" />
-                              <span className="font-mono text-[7.5px] uppercase tracking-wide">Enviar</span>
-                            </button>
+                            {isRenaming ? (
+                              <div className="col-span-full flex flex-col gap-1.5 p-1 bg-military-900 rounded-lg">
+                                <span className="font-mono text-[7px] text-military-400 uppercase font-black tracking-wider px-1">Renomear {SAVED_ITEM_KIND_LABEL[entry.kind]}:</span>
+                                <div className="flex gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={editItemName}
+                                    onChange={e => setEditItemName(e.target.value)}
+                                    className="flex-grow bg-black/60 border border-military-800 px-2 py-1 text-[10px] rounded text-emerald-300 font-mono focus:outline-none focus:border-emerald-500"
+                                    placeholder="Novo nome"
+                                  />
+                                  <button
+                                    onClick={saveRename}
+                                    className="bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 text-[8px] font-bold text-white uppercase rounded font-mono cursor-pointer"
+                                  >
+                                    OK
+                                  </button>
+                                  <button
+                                    onClick={cancelRename}
+                                    className="bg-military-800 border border-military-700 px-2 py-1 text-[8px] font-bold text-military-300 uppercase rounded font-mono cursor-pointer"
+                                  >
+                                    Sair
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <>
+                                <button
+                                  onClick={() => goToSavedItem(entry)}
+                                  className={actionButtonClass}
+                                  title="Visualizar no mapa"
+                                >
+                                  <Eye className="w-3.5 h-3.5 text-sky-700 mb-0.5" />
+                                  <span className={actionLabelClass}>Olhar</span>
+                                </button>
 
-                            {/* Option 5: Excluir */}
-                            <button
-                              onClick={() => {
-                                setSavedPoints(prev => prev.filter(p => p.id !== pt.id));
-                                showTemporaryStatus(`${isTrackItem ? 'Trilha GPS' : 'Marcador'} "${pt.name}" excluído.`);
-                              }}
-                              className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-red-950 transition-all text-military-300 hover:text-red-400"
-                              title="Remover ponto permanentemente"
-                            >
-                              <Trash2 className="w-3.5 h-3.5 text-red-500 mb-0.5" />
-                              <span className="font-mono text-[7.5px] uppercase tracking-wide">Excluir</span>
-                            </button>
+                                {entry.kind === 'trilha' && (
+                                  <button
+                                    onClick={() => {
+                                      const track = entry.item;
+                                      if (track.points && track.points.length > 1) {
+                                        const { cleanedPoints, distanceMeters, anomaliesRemoved } = sanitizeTrackPoints(track.points);
+                                        if (anomaliesRemoved > 0) {
+                                          setSavedPoints(prev => prev.map(item => item.id === track.id ? {
+                                            ...item,
+                                            points: cleanedPoints,
+                                            distance: distanceMeters
+                                          } : item));
+                                          showTemporaryStatus(`Trilha corrigida! ${anomaliesRemoved} salto(s) removido(s). Nova distância: ${formatDistance(distanceMeters)}.`);
+                                        } else {
+                                          showTemporaryStatus("Trilha validada: nenhum salto ou anomalia encontrado.");
+                                        }
+                                      }
+                                    }}
+                                    className={actionButtonClass}
+                                    title="Limpar saltos anômalos de GPS"
+                                  >
+                                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 mb-0.5" />
+                                    <span className={actionLabelClass}>Limpar</span>
+                                  </button>
+                                )}
+
+                                <button
+                                  onClick={() => {
+                                    if (entry.kind === 'ponto') {
+                                      setPointName(entry.item.name);
+                                      setEditingPointId(entry.item.id);
+                                      setMeasuringMode('add_point');
+                                      setCenter({ lat: entry.item.lat, lng: entry.item.lng });
+                                      syncDMSFromLatLng(entry.item.lat, entry.item.lng);
+                                      setIsMenuOpen(false); // Let them edit in coords box
+                                    } else {
+                                      setEditItemName(entry.name);
+                                      if (entry.kind === 'distancia') setEditingDistanceId(entry.item.id);
+                                      else if (entry.kind === 'area') setEditingAreaId(entry.item.id);
+                                      else setEditingTrackId(entry.item.id);
+                                    }
+                                  }}
+                                  className={actionButtonClass}
+                                  title={entry.kind === 'ponto' ? "Editar coordenadas ou nome" : "Renomear"}
+                                >
+                                  <Pencil className="w-3.5 h-3.5 text-emerald-400 mb-0.5" />
+                                  <span className={actionLabelClass}>Editar</span>
+                                </button>
+
+                                {entry.kind !== 'ponto' && (
+                                  <button
+                                    onClick={() => {
+                                      if (entry.kind === 'distancia') shareDistanceAsKml(entry.item);
+                                      else if (entry.kind === 'area') shareAreaAsKml(entry.item);
+                                      else shareTrackAsKml(entry.item);
+                                    }}
+                                    className={actionButtonClass}
+                                    title="Compartilhar como KML"
+                                  >
+                                    <Share2 className="w-3.5 h-3.5 text-sky-700 mb-0.5" />
+                                    <span className={actionLabelClass}>Partilhar</span>
+                                  </button>
+                                )}
+
+                                <button
+                                  onClick={() => copySavedItem(entry)}
+                                  className={actionButtonClass}
+                                  title="Copiar informações"
+                                >
+                                  {entry.kind === 'ponto'
+                                    ? <Share2 className="w-3.5 h-3.5 text-emerald-400 mb-0.5" />
+                                    : <Copy className="w-3.5 h-3.5 text-sky-700 mb-0.5" />}
+                                  <span className={actionLabelClass}>{entry.kind === 'ponto' ? 'Enviar' : 'Copiar'}</span>
+                                </button>
+
+                                <button
+                                  onClick={() => setConfirmingDeleteSavedItemId(entry.key)}
+                                  className={actionButtonClass}
+                                  title="Excluir"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5 text-red-500 mb-0.5" />
+                                  <span className={actionLabelClass}>Excluir</span>
+                                </button>
+                              </>
+                            )}
+
+                            {isConfirmingDelete && (
+                              <div className="col-span-full flex items-center justify-between gap-2 p-2 rounded-lg bg-red-950/30 border border-red-900/50">
+                                <span className="font-mono text-[8.5px] text-red-300 uppercase font-black tracking-wide">
+                                  Excluir {SAVED_ITEM_KIND_LABEL[entry.kind].toLowerCase()} "{entry.name}"?
+                                </span>
+                                <div className="flex gap-1.5 shrink-0">
+                                  <button
+                                    onClick={() => deleteSavedItem(entry)}
+                                    className="bg-red-600 hover:bg-red-500 px-2.5 py-1 text-[8px] font-bold text-white uppercase rounded font-mono cursor-pointer"
+                                  >
+                                    Excluir
+                                  </button>
+                                  <button
+                                    onClick={() => setConfirmingDeleteSavedItemId(null)}
+                                    className="bg-military-800 border border-military-700 px-2 py-1 text-[8px] font-bold text-military-300 uppercase rounded font-mono cursor-pointer"
+                                  >
+                                    Cancelar
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -7721,7 +8226,8 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                 )}
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {activeTab === 'trajetos' && (
             <div className="flex flex-col gap-4 animate-fadeIn">
@@ -7818,33 +8324,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                   {/* Stop controls */}
                   <div className="flex flex-col gap-2 mt-2">
                     <button
-                      onClick={() => {
-                        if (recordedTrackPoints.length < 2) {
-                          showTemporaryStatus("Erro: Coordenadas insuficientes para gerar uma trilha (mínimo 2 pontos).");
-                          setIsRecordingGpsTrack(false);
-                          return;
-                        }
-                        const finalName = trackName || `TRILHA GPS ${savedPoints.filter(p => p.isTrack).length + 1}`;
-                        const { cleanedPoints, distanceMeters, anomaliesRemoved } = sanitizeTrackPoints(recordedTrackPoints);
-                        const pointsToSave = cleanedPoints.length >= 2 ? cleanedPoints : recordedTrackPoints;
-                        const distToSave = cleanedPoints.length >= 2 ? distanceMeters : recordedTrackDistance;
-
-                        const newTrack: SavedPoint = {
-                          id: 'track_' + Date.now(),
-                          name: finalName,
-                          lat: pointsToSave[0].lat,
-                          lng: pointsToSave[0].lng,
-                          isTrack: true,
-                          points: pointsToSave,
-                          distance: distToSave,
-                          duration: recordedTrackElapsedTime,
-                          createdAt: Date.now()
-                        };
-                        setSavedPoints(prev => [newTrack, ...prev]);
-                        setIsRecordingGpsTrack(false);
-                        setActiveTab('pontos');
-                        showTemporaryStatus(`Trilha "${finalName}" salva com sucesso!${anomaliesRemoved > 0 ? ` (${anomaliesRemoved} saltos anômalos removidos)` : ''}`);
-                      }}
+                      onClick={() => { void saveTrackRecording(); }}
                       className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 border border-emerald-500 text-white font-sans text-[11px] font-black uppercase rounded-xl tracking-wider shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
                     >
                       <Save className="w-3.5 h-3.5" />
@@ -7852,12 +8332,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                     </button>
 
                     <button
-                      onClick={() => {
-                        if (window.confirm("Deseja realmente descartar a gravação atual? Todos os pontos coletados serão perdidos.")) {
-                          setIsRecordingGpsTrack(false);
-                          showTemporaryStatus("Gravação descartada.");
-                        }
-                      }}
+                      onClick={cancelTrackRecording}
                       className="w-full py-2.5 bg-military-800 hover:bg-red-950/30 border border-military-750 hover:border-red-900/50 text-military-400 hover:text-red-400 font-sans text-[10px] font-black uppercase rounded-xl tracking-wider transition-all cursor-pointer"
                     >
                       DESCARTAR GRAVAÇÃO
@@ -7906,6 +8381,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                       const nameToUse = inputTrackName.trim() || `TRILHA GPS ${savedPoints.filter(p => p.isTrack).length + 1}`;
                       if (startNewRecording(nameToUse)) {
                         setInputTrackName(''); // Clear field
+                        setIsMenuOpen(false); // volta ao mapa gravando
                       }
                     }}
                     className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 border border-emerald-500 text-white font-sans text-[11px] font-black uppercase rounded-xl tracking-wider shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"

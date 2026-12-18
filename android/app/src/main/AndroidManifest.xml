@@ -24,6 +24,13 @@
 
         </activity>
 
+        <!-- Gravação de trilha com a tela bloqueada: serviço em primeiro
+             plano de localização, com notificação persistente. -->
+        <service
+            android:name=".TrackRecordingService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -41,6 +48,10 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Só Android 8/9: salvar a foto na galeria pública (Pictures/Aplicações
          BPA). Android 10+ usa MediaStore sem permissão de armazenamento. -->
     <uses-permission

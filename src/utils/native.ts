@@ -160,3 +160,43 @@ export function initNativeBridge(): void {
     return originalOpen(url as string, target, features);
   }) as typeof window.open;
 }
+
+/**
+ * Plugin local Android (TrackRecorderPlugin + serviço em primeiro plano):
+ * grava a trilha GPS mesmo com a tela bloqueada, com notificação
+ * persistente, até Pausar/Parar/Cancelar. Na web/PWA não existe — a
+ * gravação segue pelo navegador enquanto a página estiver aberta.
+ */
+export interface NativeTrackPoint { lat: number; lng: number; time?: number; accuracy?: number }
+export interface NativeTrackState {
+  state: 'idle' | 'recording' | 'paused';
+  name?: string;
+  startTime?: number;
+  pausedTotalMs?: number;
+  pausedAt?: number;
+  points: NativeTrackPoint[];
+}
+
+interface TrackRecorderPlugin {
+  start(options: { name: string }): Promise<NativeTrackState>;
+  pause(): Promise<NativeTrackState>;
+  resume(): Promise<NativeTrackState>;
+  stop(): Promise<NativeTrackState>;
+  cancel(): Promise<NativeTrackState>;
+  getState(): Promise<NativeTrackState>;
+}
+
+const TrackRecorder = registerPlugin<TrackRecorderPlugin>('TrackRecorder');
+
+export const nativeTrackStart = (name: string) =>
+  isNativeApp() ? TrackRecorder.start({ name }) : Promise.resolve(null);
+export const nativeTrackPause = () =>
+  isNativeApp() ? TrackRecorder.pause() : Promise.resolve(null);
+export const nativeTrackResume = () =>
+  isNativeApp() ? TrackRecorder.resume() : Promise.resolve(null);
+export const nativeTrackStop = () =>
+  isNativeApp() ? TrackRecorder.stop() : Promise.resolve(null);
+export const nativeTrackCancel = () =>
+  isNativeApp() ? TrackRecorder.cancel() : Promise.resolve(null);
+export const nativeTrackGetState = () =>
+  isNativeApp() ? TrackRecorder.getState() : Promise.resolve(null);
