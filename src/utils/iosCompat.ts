@@ -122,6 +122,70 @@ function clickAnchorDownload(url: string, filename: string): void {
   a.remove();
 }
 
+function clickAnchorOpen(url: string): void {
+  const a = document.createElement('a');
+  a.href = url;
+  // Esquemas de outros aplicativos (whatsapp://, tg://, mailto:) sem
+  // target: com _blank o Safari abre uma guia em branco antes do app.
+  if (/^(https?|blob|data):/i.test(url)) a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+/**
+ * Abre endereço externo (IBAMA, BNMP, SICAR, esquemas de outros apps)
+ * pelo caminho certo de cada plataforma: no APK, window.open é
+ * interceptado pela ponte nativa e vira o navegador do aparelho; na
+ * web/PWA, um link target=_blank abre por cima (folha do Safari no
+ * iPhone) sem tirar o usuário do aplicativo — window.open com noopener
+ * retorna null mesmo quando abre e, no standalone, pode navegar a
+ * própria tela do app para fora.
+ */
+export function openExternalUrl(url: string, options: { native?: boolean } = {}): void {
+  if (options.native) {
+    window.open(url, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  clickAnchorOpen(url);
+}
+
+/**
+ * Copia texto com retorno honesto: Clipboard API quando existe e, se
+ * ela faltar ou recusar (Safari sem foco, WebView antiga), o caminho
+ * clássico do campo temporário. Retorna false quando nada copiou —
+ * quem chama só anuncia sucesso com true.
+ */
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Segue para o caminho clássico abaixo.
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.readOnly = true;
+    textarea.style.position = 'fixed';
+    textarea.style.top = '0';
+    textarea.style.left = '0';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    const copied = document.execCommand('copy');
+    textarea.remove();
+    return copied;
+  } catch {
+    return false;
+  }
+}
+
 export interface ShareOrDownloadOptions {
   title?: string;
   text?: string;
@@ -142,7 +206,18 @@ export async function shareOrDownloadFile(
   filename: string,
   options: ShareOrDownloadOptions = {},
 ): Promise<FileDeliveryOutcome> {
-  const file = new File([blob], filename, { type: blob.type || 'application/octet-stream' });
+  // Tipo sem parâmetros ("text/csv;charset=utf-8" -> "text/csv"): com o
+  // parâmetro, o canShare do Safari recusa arquivos que ele compartilha
+  // normalmente (CSV/JSON/TXT). Se mesmo assim o tipo for desconhecido
+  // para a folha de compartilhar (ex.: .kml), tenta octet-stream
+  // mantendo o nome/extensão — salvar em Arquivos continua igual.
+  const mime = (blob.type || 'application/octet-stream').split(';')[0].trim()
+    || 'application/octet-stream';
+  let file = new File([blob], filename, { type: mime });
+  if (!canShareFile(file) && mime !== 'application/octet-stream') {
+    const generic = new File([blob], filename, { type: 'application/octet-stream' });
+    if (canShareFile(generic)) file = generic;
+  }
   const delivery = chooseFileDelivery({
     ios: options.ios ?? isIOS(),
     native: options.native ?? false,
@@ -163,16 +238,14 @@ export async function shareOrDownloadFile(
   const url = URL.createObjectURL(blob);
   try {
     if (delivery === 'open' || (delivery === 'share' && (options.ios ?? isIOS()))) {
-      const opened = window.open(url, '_blank', 'noopener');
-      if (opened) {
-        // Não revogar já: a nova guia precisa carregar o blob.
-        setTimeout(() => URL.revokeObjectURL(url), 60_000);
-        return 'opened';
-      }
-      // Popup bloqueado: tenta o download direto como último recurso.
-      clickAnchorDownload(url, filename);
+      // Âncora com target=_blank em vez de window.open: no PWA da Tela
+      // de Início o window.open de blob pode substituir a tela do app
+      // (ou ser bloqueado em silêncio); o toque num link abre a folha/
+      // guia do Safari por cima, com volta para o aplicativo.
+      clickAnchorOpen(url);
+      // Não revogar já: a nova guia precisa carregar o blob.
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      return 'downloaded';
+      return 'opened';
     }
     clickAnchorDownload(url, filename);
     // Revogar tarde: Safari/Android podem demorar a consumir o blob.

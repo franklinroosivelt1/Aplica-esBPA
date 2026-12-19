@@ -5,7 +5,8 @@ import {
   fileAcceptFor, VECTOR_FILE_ACCEPT, shouldHoldWakeLock, WakeLockController,
   trackRecordingWarning, isQuotaExceededError, storageErrorMessage,
   requestPersistentStorage, cameraConstraintAttempts, cameraErrorMessage,
-  fileDeliveryMessage, geolocationErrorMessage,
+  fileDeliveryMessage, geolocationErrorMessage, shareOrDownloadFile,
+  copyTextToClipboard,
 } from '../src/utils/iosCompat';
 
 const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
@@ -180,4 +181,48 @@ test('GPS: negado no iPhone aponta Ajustes; sem HTTPS aponta o endereço seguro'
   assert.match(geolocationErrorMessage({ code: 1 }, { secureContext: true, ios: true }), /Serviços de Localização/);
   assert.match(geolocationErrorMessage({ code: 1 }, { secureContext: false, ios: true }), /HTTPS/);
   assert.match(geolocationErrorMessage({ code: 2 }, { secureContext: true, ios: false }), /indisponível/);
+});
+
+test('entrega: tipo sem charset compartilha no Safari; .kml cai para octet-stream', async () => {
+  const shared: Array<{ name: string; type: string }> = [];
+  const originalNavigator = globalThis.navigator;
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      userAgent: IPHONE_UA,
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+      canShare: ({ files }: { files: File[] }) =>
+        files[0].type === 'text/csv' || files[0].type === 'application/octet-stream',
+      share: async ({ files }: { files: File[] }) => {
+        shared.push({ name: files[0].name, type: files[0].type });
+      },
+    },
+  });
+  try {
+    const csvOutcome = await shareOrDownloadFile(
+      new Blob(['a;b'], { type: 'text/csv;charset=utf-8' }),
+      'cubagem.csv',
+      { ios: true, native: false },
+    );
+    assert.equal(csvOutcome, 'shared');
+    assert.deepEqual(shared[0], { name: 'cubagem.csv', type: 'text/csv' });
+
+    const kmlOutcome = await shareOrDownloadFile(
+      new Blob(['<kml/>'], { type: 'application/vnd.google-earth.kml+xml' }),
+      'pontos.kml',
+      { ios: true, native: false },
+    );
+    assert.equal(kmlOutcome, 'shared');
+    assert.deepEqual(shared[1], { name: 'pontos.kml', type: 'application/octet-stream' });
+  } finally {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: originalNavigator,
+    });
+  }
+});
+
+test('copiar texto: sem Clipboard API nem documento, retorna false (não finge sucesso)', async () => {
+  assert.equal(await copyTextToClipboard('coordenada'), false);
 });

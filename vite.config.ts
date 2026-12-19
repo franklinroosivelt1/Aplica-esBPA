@@ -36,32 +36,11 @@ export default defineConfig({
         skipWaiting: true,
         runtimeCaching: [
           {
-            urlPattern: /^https:\/\/.*tile\.openstreetmap\.org\/.*/i,
-            handler: 'CacheFirst',
-            options: {
-              cacheName: 'osm-tiles-cache',
-              expiration: {
-                maxEntries: 12000, // sem expiração por idade: só despejo LRU no teto
-              },
-              cacheableResponse: {
-                statuses: [0, 200],
-              },
-            },
-          },
-          {
-            urlPattern: /^https:\/\/server\.arcgisonline\.com\/ArcGIS\/rest\/services\/World_Imagery\/.*/i,
-            handler: 'CacheFirst',
-            options: {
-              cacheName: 'satellite-tiles-cache',
-              expiration: {
-                maxEntries: 12000,
-              },
-              cacheableResponse: {
-                statuses: [0, 200],
-              },
-            },
-          },
-          {
+            // Só o mapa-base realmente usado (Google Satélite). O cache
+            // offline principal é o IndexedDB (igual ao APK); esta rota
+            // é a rede de segurança para resposta opaca servida ao <img>.
+            // Rotas OSM/ArcGIS foram removidas: nenhum mapa-base as usa
+            // e só ocupariam armazenamento no iPhone.
             urlPattern: /^https:\/\/mt[0-3]\.google\.com\/.*/i,
             handler: 'CacheFirst',
             options: {

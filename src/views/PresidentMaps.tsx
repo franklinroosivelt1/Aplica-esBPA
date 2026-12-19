@@ -58,6 +58,7 @@ import {
   isIOS, shareOrDownloadFile, fileDeliveryMessage, fileAcceptFor,
   VECTOR_FILE_ACCEPT, GEOPDF_FILE_ACCEPT, WakeLockController,
   trackRecordingWarning, safeLocalStorageSet, geolocationErrorMessage,
+  copyTextToClipboard, openExternalUrl,
 } from '../utils/iosCompat';
 import brandLogo from '../assets/images/batalhao_ambiental_logo_1779854041969.png';
 import { parseUploadedFile, SicarProperty, getPreloadedAcreBase, isDemonstrativeLayerName, displayLayerName } from '../utils/sicarEngine';
@@ -451,13 +452,32 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   const compassPermissionAsked = useRef(false);
   const requestCompassPermission = () => {
     if (compassPermissionAsked.current) return;
-    compassPermissionAsked.current = true;
+    if (typeof DeviceOrientationEvent === 'undefined') return;
     const doe = DeviceOrientationEvent as unknown as {
       requestPermission?: () => Promise<string>;
     };
-    if (typeof doe?.requestPermission === 'function') {
-      doe.requestPermission().catch(() => {});
+    if (typeof doe?.requestPermission !== 'function') {
+      compassPermissionAsked.current = true;
+      return;
     }
+    compassPermissionAsked.current = true;
+    doe.requestPermission()
+      .then((result) => {
+        if (result !== 'granted') {
+          // Negada: avisa o caminho e permite tentar de novo no próximo
+          // toque (depois de liberar nos Ajustes), em vez de a seta
+          // ficar parada para sempre sem explicação.
+          compassPermissionAsked.current = false;
+          setStatusMessage(
+            'Bússola sem permissão: a seta não aponta para a frente do aparelho. '
+            + 'No iPhone, libere em Ajustes > Safari > Movimento e Orientação e toque no mapa de novo.',
+          );
+          setTimeout(() => setStatusMessage(null), 6000);
+        }
+      })
+      .catch(() => {
+        compassPermissionAsked.current = false;
+      });
   };
 
   const compassAbsoluteSeen = useRef(false);
@@ -585,7 +605,11 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   });
 
   // Save to LocalStorage whenever savedPoints change
+  const initialSavedPointsRef = useRef(savedPoints);
   useEffect(() => {
+    // Não gravar na abertura: valor ilegível salvo não é apagado só por
+    // abrir o módulo; grava quando o usuário realmente altera a lista.
+    if (savedPoints === initialSavedPointsRef.current) return;
     safeLocalStorageSet('president_saved_points', JSON.stringify(savedPoints));
   }, [savedPoints]);
 
@@ -599,7 +623,11 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   });
 
   // Save to LocalStorage whenever savedDistances change
+  const initialSavedDistancesRef = useRef(savedDistances);
   useEffect(() => {
+    // Não gravar na abertura: valor ilegível salvo não é apagado só por
+    // abrir o módulo; grava quando o usuário realmente altera a lista.
+    if (savedDistances === initialSavedDistancesRef.current) return;
     safeLocalStorageSet('president_saved_distances', JSON.stringify(savedDistances));
   }, [savedDistances]);
 
@@ -613,7 +641,11 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   });
 
   // Save to LocalStorage whenever savedAreas change
+  const initialSavedAreasRef = useRef(savedAreas);
   useEffect(() => {
+    // Não gravar na abertura: valor ilegível salvo não é apagado só por
+    // abrir o módulo; grava quando o usuário realmente altera a lista.
+    if (savedAreas === initialSavedAreasRef.current) return;
     safeLocalStorageSet('president_saved_areas', JSON.stringify(savedAreas));
   }, [savedAreas]);
 
@@ -759,8 +791,15 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     return localStorage.getItem('president_recording_active') === 'true';
   });
   const [recordedTrackPoints, setRecordedTrackPoints] = useState<Array<{ lat: number; lng: number }>>(() => {
-    const saved = localStorage.getItem('president_recorded_points');
-    return saved ? JSON.parse(saved) : [];
+    try {
+      const saved = localStorage.getItem('president_recorded_points');
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed)
+        ? parsed.filter(pt => pt && Number.isFinite(pt.lat) && Number.isFinite(pt.lng))
+        : [];
+    } catch {
+      return [];
+    }
   });
   const [recordedTrackDistance, setRecordedTrackDistance] = useState<number>(() => {
     const saved = localStorage.getItem('president_recorded_distance');
@@ -997,7 +1036,9 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       const updated = prev.map(m => m.id === id ? { ...m, opacity } : m);
       const targetMap = updated.find(m => m.id === id);
       if (targetMap) {
-        dbSaveMap(targetMap).catch(() => {});
+        dbSaveMap(targetMap).catch(() => {
+          showTemporaryStatus('Não foi possível salvar a opacidade do mapa neste aparelho.');
+        });
       }
       return updated;
     });
@@ -1006,7 +1047,12 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   // Initialize and load saved maps and layers
   useEffect(() => {
-    dbGetMaps().then(maps => {
+    dbGetMaps().catch((err) => {
+      console.warn('Falha ao carregar mapas importados:', err);
+      setStatusMessage('Não foi possível carregar os mapas importados salvos neste aparelho. Nada foi apagado; feche e reabra o módulo para tentar de novo.');
+      setTimeout(() => setStatusMessage(null), 6000);
+      return [] as ImportedMap[];
+    }).then(maps => {
       // Sort maps according to saved layer order if present
       const savedOrderStr = localStorage.getItem('president_map_order');
       if (savedOrderStr) {
@@ -1043,7 +1089,12 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       }
     });
 
-    dbGetKmls().then(async kmls => {
+    dbGetKmls().catch((err) => {
+      console.warn('Falha ao carregar camadas vetoriais:', err);
+      setStatusMessage('Não foi possível carregar as camadas vetoriais salvas neste aparelho. Nada foi apagado; feche e reabra o módulo para tentar de novo.');
+      setTimeout(() => setStatusMessage(null), 6000);
+      return [] as KmlData[];
+    }).then(async kmls => {
       // Ordem de sobreposição salva (Subir/Descer das Camadas Vetoriais)
       try {
         const savedOrder = JSON.parse(localStorage.getItem('president_vector_order') || '[]') as string[];
@@ -1095,6 +1146,13 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
   // Reference to last accepted GPS point for speed/jump calculations
   const lastAcceptedGpsRef = useRef<{ lat: number; lng: number; time: number; accuracy: number } | null>(null);
+  // Retomada após pausa/bloqueio de tela (web): o próximo ponto entra
+  // sem o filtro anti-salto e sem somar a distância do trecho sem
+  // gravação — senão, ao voltar longe do último ponto, todos os pontos
+  // seguintes seriam rejeitados como "salto" e a trilha pararia em
+  // silêncio.
+  const trackResumeGapRef = useRef(false);
+  const gpsDeniedWarnedRef = useRef(false);
 
   // Centralized GPS processor that filters out low-accuracy cell tower spikes & teleportation glitches
   const processGpsPosition = (pos: GeolocationPosition) => {
@@ -1117,6 +1175,8 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       }
 
       const newPoint = { lat, lng, time: Date.now(), accuracy };
+      const acceptAfterGap = trackResumeGapRef.current;
+      trackResumeGapRef.current = false;
 
       setRecordedTrackPoints(prev => {
         if (prev.length === 0) {
@@ -1127,6 +1187,13 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         const lastPt = prev[prev.length - 1];
         const distKm = calculateHaversineDistance(lastPt, newPoint);
         const distM = distKm * 1000;
+
+        if (acceptAfterGap) {
+          // Primeiro ponto depois da pausa/bloqueio: entra na trilha,
+          // mas a distância do trecho sem gravação não é inventada.
+          lastAcceptedGpsRef.current = newPoint;
+          return distM < 1.0 ? prev : [...prev, newPoint];
+        }
 
         // Quality Gate 2: Ignore minimal jitter while standing still (< 1.0m)
         if (distM < 1.0) {
@@ -1158,10 +1225,18 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     if (!navigator.geolocation) return;
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
+        gpsDeniedWarnedRef.current = false;
         processGpsPosition(pos);
       },
       (err) => {
         console.warn("GPS Indisponível ou Permissão Negada", err);
+        // Permissão negada não fica silenciosa: avisa uma vez com o
+        // caminho para liberar (o restante do mapa continua utilizável).
+        if (err?.code === 1 && !gpsDeniedWarnedRef.current) {
+          gpsDeniedWarnedRef.current = true;
+          setStatusMessage(geolocationErrorMessage(err));
+          setTimeout(() => setStatusMessage(null), 6000);
+        }
       },
       { enableHighAccuracy: true, maximumAge: 1000, timeout: 5000 }
     );
@@ -1224,7 +1299,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       if (!tileUrl || tileCache.current.has(tileUrl)) return;
 
       const loadingImg = new Image();
-      if (tileCache.current.size >= 750) {
+      if (tileCache.current.size >= 300) {
         const oldestKey = tileCache.current.keys().next().value;
         if (oldestKey) {
           const imgToEvict = tileCache.current.get(oldestKey);
@@ -1316,16 +1391,11 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           if (!response.ok && response.type !== 'opaque') {
             throw new Error('HTTP ' + response.status);
           }
-          // Rede de segurança: guarda também no Cache Storage que o
-          // service worker lê (resposta opaca do Google nem sempre tem
-          // corpo legível para gravar no IndexedDB).
-          if (typeof caches !== 'undefined') {
-            caches.open('google-tiles-cache')
-              .then(cache => cache.put(tileUrl, response.clone()))
-              .catch(() => {});
-          }
           const blob = await response.blob();
           if (blob.size > 0) {
+            // IndexedDB é o cache offline (igual ao APK). Não duplicar
+            // manualmente no Cache Storage: no iPhone isso dobra o
+            // consumo de armazenamento da área visualizada.
             dbSaveTile(tileUrl, blob).catch(err => console.warn("Failed to save tile:", err));
             showImage(URL.createObjectURL(blob));
           } else {
@@ -3143,6 +3213,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     setIsTrackPaused(false);
     // Não ligar o último ponto de antes da pausa com o próximo salto.
     lastAcceptedGpsRef.current = null;
+    trackResumeGapRef.current = true;
     nativeTrackResume().catch(() => {});
     showTemporaryStatus('Gravação retomada.');
   };
@@ -3223,12 +3294,22 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
 
       // 1. Wake Lock: mantém a tela acesa gravando (libera ao
       // pausar/parar/cancelar pelo stopKeepAlive; reacende ao voltar).
-      await wakeLockRef.current?.sync({
+      const wakeHeld = await wakeLockRef.current?.sync({
         recording: isRecordingGpsTrack,
         paused: isTrackPaused,
         visible: document.visibilityState === 'visible',
         native: isNativeApp(),
       });
+      if (!isNativeApp() && !wakeHeld
+        && document.visibilityState === 'visible') {
+        // Sem Wake Lock (Safari antigo/modo de baixo consumo) a tela
+        // pode bloquear e pausar a gravação: avisa em vez de prometer.
+        setStatusMessage(
+          'Não foi possível manter a tela acesa neste aparelho: se ela bloquear, '
+          + 'a gravação pausa e continua ao voltar ao aplicativo.',
+        );
+        setTimeout(() => setStatusMessage(null), 6000);
+      }
 
       // Áudio/worker de fundo só no navegador Android: no iPhone não
       // mantém a gravação com a tela bloqueada e no APK é desnecessário.
@@ -3397,6 +3478,12 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   // Handle visibility changes to re-acquire wake lock & trigger immediate position fix upon unlock
   useEffect(() => {
     const handleVisibility = async () => {
+      if (document.visibilityState !== 'visible' && isRecordingGpsTrack
+        && !isTrackPaused && !isNativeApp()) {
+        // Indo para segundo plano/bloqueio na web: ao voltar, o próximo
+        // ponto é retomada (sem filtro anti-salto nem distância inventada).
+        trackResumeGapRef.current = true;
+      }
       if (document.visibilityState === 'visible' && isRecordingGpsTrack) {
         // Reacende o Wake Lock ao voltar à página — só gravando, sem
         // pausa e fora do APK (pausado não segura a tela acesa).
@@ -3434,6 +3521,24 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     const intervalId = setInterval(tick, 1000);
     return () => clearInterval(intervalId);
   }, [isRecordingGpsTrack, recordedTrackStartTime, trackPausedTotalMs, trackPausedAt]);
+
+  // Gravação restaurada ao reabrir (web): avisa que ela continua e que
+  // vale a regra da tela acesa, em vez de retomar em silêncio.
+  const restoredRecordingWarnedRef = useRef(false);
+  useEffect(() => {
+    if (restoredRecordingWarnedRef.current) return;
+    restoredRecordingWarnedRef.current = true;
+    if (isRecordingGpsTrack && !isNativeApp()) {
+      trackResumeGapRef.current = true;
+      setStatusMessage(
+        'Gravação de trilha retomada de onde parou. No navegador ela só continua '
+        + 'com o aplicativo aberto e a tela acesa.',
+      );
+      setTimeout(() => setStatusMessage(null), 6000);
+    }
+    // Só na abertura do módulo.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Center map on target coordinate
   const centerOnGps = () => {
@@ -3507,17 +3612,28 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
     }, 4000);
   };
 
+  // Copiar só anuncia sucesso quando copiou de verdade (Clipboard API
+  // pode faltar/recusar no Safari; o caminho clássico cobre a maioria).
+  const copyWithStatus = async (text: string, successMessage: string) => {
+    const copied = await copyTextToClipboard(text);
+    showTemporaryStatus(copied
+      ? successMessage
+      : 'Não foi possível copiar automaticamente. Toque e segure no texto para copiar manualmente.');
+  };
+
   // Copy center coordinates to clipboard formatted as DMS
   const copyCoordinates = () => {
     const latDms = decimalToDMS(center.lat, 'lat');
     const lngDms = decimalToDMS(center.lng, 'lng');
     const fullText = `${latDms}, ${lngDms}`;
     
-    navigator.clipboard.writeText(fullText).then(() => {
-      setCopiedText(true);
-      setTimeout(() => setCopiedText(false), 2000);
-    }).catch(err => {
-      console.error("Incapaz de copiar", err);
+    void copyTextToClipboard(fullText).then((copied) => {
+      if (copied) {
+        setCopiedText(true);
+        setTimeout(() => setCopiedText(false), 2000);
+      } else {
+        showTemporaryStatus('Não foi possível copiar a coordenada automaticamente.');
+      }
     });
   };
 
@@ -3538,8 +3654,10 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         { title: `Aplicações BPA - ${map.name}`, text: shareText, preferShare: true, native: isNativeApp() },
       );
       if (outcome === 'downloaded') {
-        try { await navigator.clipboard.writeText(shareText); } catch { /* texto é bônus */ }
-        showTemporaryStatus("Backup JSON baixado e texto de compartilhamento copiado para a área de transferência!");
+        const copied = await copyTextToClipboard(shareText);
+        showTemporaryStatus(copied
+          ? "Backup JSON baixado e texto de compartilhamento copiado para a área de transferência!"
+          : "Backup JSON baixado. O texto de compartilhamento não pôde ser copiado automaticamente.");
       } else {
         showTemporaryStatus(outcome === 'shared'
           ? "Opções de compartilhamento abertas!"
@@ -3554,6 +3672,9 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   // --- PARSE GEOPDF SPATIAL REFERENCES ---
   const handlePdfUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Limpar o seletor já: importar o mesmo GeoPDF de novo (ex.: após
+    // excluir o mapa) precisa disparar a importação outra vez.
+    e.target.value = '';
     if (!file) return;
     const lowerName = file.name.toLowerCase();
     if (!lowerName.endsWith('.pdf') && !lowerName.endsWith('.json')
@@ -3704,7 +3825,14 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       const pdf = await loadingTask.promise;
       const page = await pdf.getPage(1);
 
-      const scale = 2; // high definition scale mapping
+      // Escala alta com teto de canvas: página grande (A0/A1) em escala
+      // 2 estoura o limite de canvas do Safari e gera imagem em branco.
+      const baseViewport = page.getViewport({ scale: 1 });
+      const scale = Math.min(
+        2,
+        4096 / Math.max(baseViewport.width, baseViewport.height),
+        Math.sqrt((12 * 1024 * 1024) / Math.max(1, baseViewport.width * baseViewport.height)),
+      );
       const viewport = page.getViewport({ scale });
       const offscreenCanvas = document.createElement('canvas');
       offscreenCanvas.width = viewport.width;
@@ -4688,7 +4816,9 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
   const changeKmlOpacity = async (id: string, opacity: number) => {
     const updated = kmlLayers.map(k => {
       if (k.id === id) {
-        dbSaveKml({ ...k, opacity });
+        dbSaveKml({ ...k, opacity }).catch(() => {
+          showTemporaryStatus('Não foi possível salvar a opacidade da camada neste aparelho.');
+        });
         return { ...k, opacity };
       }
       return k;
@@ -4736,11 +4866,20 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
           await navigator.share({ title: `Aplicações BPA - ${displayLayerName(layer.name)}`, text: shareText });
           showTemporaryStatus('Opções de compartilhamento abertas!');
         } else {
-          await navigator.clipboard.writeText(shareText);
-          showTemporaryStatus('Resumo da camada copiado para a área de transferência.');
+          const copied = await copyTextToClipboard(shareText);
+          showTemporaryStatus(copied
+            ? 'Resumo da camada copiado para a área de transferência.'
+            : 'Não foi possível compartilhar nem copiar o resumo da camada.');
         }
       } catch (e: any) {
-        if (e?.name !== 'AbortError') showTemporaryStatus('Compartilhamento cancelado.');
+        if (e?.name === 'AbortError') {
+          showTemporaryStatus('Compartilhamento cancelado.');
+        } else {
+          const copied = await copyTextToClipboard(shareText);
+          showTemporaryStatus(copied
+            ? 'Resumo da camada copiado para a área de transferência.'
+            : 'Não foi possível compartilhar nem copiar o resumo da camada.');
+        }
       }
       return;
     }
@@ -5024,7 +5163,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         {/* Confirmação curta e discreta (sem balão de "modo ativo") */}
         {statusMessage && measuringMode === 'none' && (
           <div
-            className="absolute bottom-[calc(3.25rem+env(safe-area-inset-bottom,0px))] left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-sm z-40 bg-[#123c4d]/95 text-white text-[11px] font-mono border border-white/20 py-2 px-3 rounded-2xl shadow-2xl text-center backdrop-blur-md"
+            className="absolute bottom-[calc(3.25rem+env(safe-area-inset-bottom,0px))] left-3 right-[4.25rem] max-w-sm z-40 bg-[#123c4d]/95 text-white text-[11px] font-mono border border-white/20 py-2 px-3 rounded-2xl shadow-2xl text-center backdrop-blur-md"
             onMouseDown={e => e.stopPropagation()}
             onMouseUp={e => e.stopPropagation()}
             onTouchStart={e => e.stopPropagation()}
@@ -5111,8 +5250,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                   <button
                     onClick={() => {
                       const text = `${selectedSavedPoint.name} | GMS: ${decimalToDMS(selectedSavedPoint.lat, 'lat')} / ${decimalToDMS(selectedSavedPoint.lng, 'lng')} | DEC: ${selectedSavedPoint.lat.toFixed(6)}, ${selectedSavedPoint.lng.toFixed(6)}`;
-                      navigator.clipboard.writeText(text);
-                      showTemporaryStatus("Coordenadas copiadas para área de transferência!");
+                      void copyWithStatus(text, "Coordenadas copiadas para área de transferência!");
                     }}
                     className="w-full flex items-center justify-center gap-1.5 py-2 px-2.5 rounded bg-[#14707f] hover:bg-[#14707f] text-[10px] font-mono text-white font-extrabold uppercase tracking-widest transition-all"
                   >
@@ -5542,8 +5680,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                             <button
                               type="button"
                               onClick={() => {
-                                navigator.clipboard.writeText(selectedFeature.numCar || '');
-                                showTemporaryStatus("Nº do CAR copiado!");
+                                void copyWithStatus(selectedFeature.numCar || '', "Nº do CAR copiado!");
                               }}
                               className="flex items-center gap-1 text-xs font-mono font-bold text-military-100 bg-military-900 hover:bg-military-850 px-2.5 py-1 rounded-lg transition-colors border border-military-700 cursor-pointer"
                               title="Copiar Número do CAR"
@@ -5696,9 +5833,13 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                               type="button"
                               onClick={() => {
                                 const carCode = selectedFeature.numCar || selectedFeature.name;
-                                navigator.clipboard.writeText(carCode);
-                                window.open('https://car.gov.br/#/consultar', '_blank', 'noopener,noreferrer');
-                                showTemporaryStatus("Nº do CAR copiado! Cole na consulta pública do SICAR (car.gov.br).");
+                                const copyPromise = copyTextToClipboard(carCode);
+                                openExternalUrl('https://car.gov.br/#/consultar', { native: isNativeApp() });
+                                void copyPromise.then((copied) => {
+                                  showTemporaryStatus(copied
+                                    ? "Nº do CAR copiado! Cole na consulta pública do SICAR (car.gov.br)."
+                                    : `Consulta do SICAR aberta. Nº do CAR para digitar: ${carCode}`);
+                                });
                               }}
                               className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-military-900 hover:bg-military-850 text-military-100 border border-military-700 font-mono text-xs font-bold uppercase transition-all active:scale-95 cursor-pointer"
                               title="Copiar código e abrir consulta oficial no SICAR"
@@ -5770,8 +5911,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                           if (featureLengthKm > 0) copyText += `\nPerímetro dos Limites: ${featureLengthKm.toFixed(3)} km (${(featureLengthKm * 1000).toLocaleString('pt-BR')} m)`;
                           if (featureAreaHectares > 0 && !selectedFeature.areaHa) copyText += `\nÁrea Calculada: ${featureAreaHectares.toFixed(2)} ha`;
                           if (selectedFeature.description) copyText += `\nAtributos Complementares:\n${selectedFeature.description.replace(/<[^>]*>/g, ' ').trim()}`;
-                          navigator.clipboard.writeText(copyText);
-                          showTemporaryStatus("Todos os dados do CAR foram copiados com sucesso!");
+                          void copyWithStatus(copyText, "Todos os dados do CAR foram copiados com sucesso!");
                         }}
                         className="flex-1 flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#14707f] hover:bg-[#123c4d] text-xs sm:text-sm font-mono text-white font-extrabold uppercase tracking-wider transition-all shadow-md active:scale-95 cursor-pointer"
                       >
@@ -5886,8 +6026,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                   <button
                     onClick={() => {
                       const text = `${selectedDistance.name} | Distância: ${selectedDistance.distance.toFixed(3)} km | ${selectedDistance.points.length} pontos`;
-                      navigator.clipboard.writeText(text);
-                      showTemporaryStatus("Informações de trajeto copiadas!");
+                      void copyWithStatus(text, "Informações de trajeto copiadas!");
                     }}
                     className="w-full flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl bg-[#14707f] hover:bg-[#14707f] text-[10px] font-mono text-white font-extrabold uppercase tracking-widest transition-all"
                   >
@@ -5977,8 +6116,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                   <button
                     onClick={() => {
                       const text = `${selectedArea.name} | Área: ${selectedArea.area.toFixed(2)} ha | ${selectedArea.points.length} vértices`;
-                      navigator.clipboard.writeText(text);
-                      showTemporaryStatus("Informações de área copiadas!");
+                      void copyWithStatus(text, "Informações de área copiadas!");
                     }}
                     className="w-full flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl bg-[#14707f] hover:bg-[#14707f] text-[10px] font-mono text-white font-extrabold uppercase tracking-widest transition-all"
                   >
@@ -6359,7 +6497,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                               setLatD(e.target.value);
                               updateCenterFromDMS(e.target.value, latM, latS, latH, lngD, lngM, lngS, lngH);
                             }}
-                            className="w-full bg-military-950 border border-military-850 text-center rounded p-1 text-military-100 focus:outline-none" 
+                            inputMode="decimal" autoComplete="off" className="w-full bg-military-950 border border-military-850 text-center rounded p-1 text-military-100 focus:outline-none" 
                           />
                           <span className="text-[7px] text-military-500 uppercase mt-0.5">Graus</span>
                         </div>
@@ -6371,7 +6509,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                               setLatM(e.target.value);
                               updateCenterFromDMS(latD, e.target.value, latS, latH, lngD, lngM, lngS, lngH);
                             }}
-                            className="w-full bg-military-950 border border-military-850 text-center rounded p-1 text-military-100 focus:outline-none" 
+                            inputMode="decimal" autoComplete="off" className="w-full bg-military-950 border border-military-850 text-center rounded p-1 text-military-100 focus:outline-none" 
                           />
                           <span className="text-[7px] text-military-500 uppercase mt-0.5">Minutos</span>
                         </div>
@@ -6383,7 +6521,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                               setLatS(e.target.value);
                               updateCenterFromDMS(latD, latM, e.target.value, latH, lngD, lngM, lngS, lngH);
                             }}
-                            className="w-full bg-military-950 border border-military-850 text-center rounded p-1 text-military-100 focus:outline-none" 
+                            inputMode="decimal" autoComplete="off" className="w-full bg-military-950 border border-military-850 text-center rounded p-1 text-military-100 focus:outline-none" 
                           />
                           <span className="text-[7px] text-military-500 uppercase mt-0.5">Segundos</span>
                         </div>
@@ -6412,7 +6550,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                               setLngD(e.target.value);
                               updateCenterFromDMS(latD, latM, latS, latH, e.target.value, lngM, lngS, lngH);
                             }}
-                            className="w-full bg-military-950 border border-military-850 text-center rounded p-1 text-military-100 focus:outline-none" 
+                            inputMode="decimal" autoComplete="off" className="w-full bg-military-950 border border-military-850 text-center rounded p-1 text-military-100 focus:outline-none" 
                           />
                           <span className="text-[7px] text-military-500 uppercase mt-0.5">Graus</span>
                         </div>
@@ -6424,7 +6562,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                               setLngM(e.target.value);
                               updateCenterFromDMS(latD, latM, latS, latH, lngD, e.target.value, lngS, lngH);
                             }}
-                            className="w-full bg-military-950 border border-military-850 text-center rounded p-1 text-military-100 focus:outline-none" 
+                            inputMode="decimal" autoComplete="off" className="w-full bg-military-950 border border-military-850 text-center rounded p-1 text-military-100 focus:outline-none" 
                           />
                           <span className="text-[7px] text-military-500 uppercase mt-0.5">Minutos</span>
                         </div>
@@ -6436,7 +6574,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                               setLngS(e.target.value);
                               updateCenterFromDMS(latD, latM, latS, latH, lngD, lngM, e.target.value, lngH);
                             }}
-                            className="w-full bg-military-950 border border-military-850 text-center rounded p-1 text-military-100 focus:outline-none" 
+                            inputMode="decimal" autoComplete="off" className="w-full bg-military-950 border border-military-850 text-center rounded p-1 text-military-100 focus:outline-none" 
                           />
                           <span className="text-[7px] text-military-500 uppercase mt-0.5">Segundos</span>
                         </div>
@@ -6468,7 +6606,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                             setCenter(prev => ({ ...prev, lat: parsed }));
                           }
                         }}
-                        className="flex-grow bg-military-950 border border-military-850 p-1.5 rounded text-military-100 font-mono text-center focus:outline-none focus:border-sky-600/60"
+                        inputMode="decimal" autoComplete="off" className="flex-grow bg-military-950 border border-military-850 p-1.5 rounded text-military-100 font-mono text-center focus:outline-none focus:border-sky-600/60"
                         placeholder="Ex: -9.043120"
                       />
                     </div>
@@ -6485,7 +6623,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                             setCenter(prev => ({ ...prev, lng: parsed }));
                           }
                         }}
-                        className="flex-grow bg-military-950 border border-military-850 p-1.5 rounded text-military-100 font-mono text-center focus:outline-none focus:border-sky-600/60"
+                        inputMode="decimal" autoComplete="off" className="flex-grow bg-military-950 border border-military-850 p-1.5 rounded text-military-100 font-mono text-center focus:outline-none focus:border-sky-600/60"
                         placeholder="Ex: -68.655810"
                       />
                     </div>
@@ -6501,7 +6639,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
       <div className={`absolute top-0 right-0 h-full w-[85%] max-w-sm bg-military-900 border-l border-military-700 z-50 transform transition-transform duration-300 ease-out flex flex-col shadow-2xl ${isMenuOpen ? 'translate-x-0' : 'translate-x-full'}`}>
         
         {/* Drawer Header */}
-        <div className="p-4 border-b border-military-700 flex items-center justify-between bg-military-800">
+        <div className="px-4 pb-4 pt-[calc(1rem+env(safe-area-inset-top,0px))] border-b border-military-700 flex items-center justify-between bg-military-800">
           <div className="flex items-center gap-2">
             <Compass className="w-5 h-5 text-military-300 animate-spin-slow" />
             <h1 className="text-sm font-black tracking-wider uppercase text-military-100 font-mono">APLICAÇÕES BPA</h1>
@@ -6550,7 +6688,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
         </div>
 
         {/* Sliding Tabs Viewport */}
-        <div className="flex-grow overflow-y-auto p-4 space-y-6">
+        <div className="flex-grow overflow-y-auto px-4 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] space-y-6">
           {activeTab === 'camadas' && (
             <div className="space-y-4">
               
@@ -7371,8 +7509,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                       <button
                                         onClick={() => {
                                           const text = `${sd.name} | Total: ${sd.distance.toFixed(2)} km | Coordenadas: ${sd.points.map((p, idx) => `P${idx+1}: [${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}]`).join(' -> ')}`;
-                                          navigator.clipboard.writeText(text);
-                                          showTemporaryStatus("Coordenadas do trajeto copiadas!");
+                                          void copyWithStatus(text, "Coordenadas do trajeto copiadas!");
                                         }}
                                         className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white"
                                         title="Copiar Coordenadas"
@@ -7562,8 +7699,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                       <button
                                         onClick={() => {
                                           const text = `${sa.name} | Tamanho: ${sa.area.toFixed(2)} ha | Vértices: ${sa.points.map((p, idx) => `V${idx+1}: [${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}]`).join(' -> ')}`;
-                                          navigator.clipboard.writeText(text);
-                                          showTemporaryStatus("Coordenadas da área copiadas!");
+                                          void copyWithStatus(text, "Coordenadas da área copiadas!");
                                         }}
                                         className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white"
                                         title="Copiar Coordenadas"
@@ -7829,8 +7965,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                                           <button
                                             onClick={() => {
                                               const text = `${track.name} | Total: ${((track.distance || 0) / 1000).toFixed(2)} km | Duração: ${formatElapsedTime(track.duration || 0)} | Pontos: ${track.points?.map((p, idx) => `P${idx+1}: [${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}]`).join(' -> ')}`;
-                                              navigator.clipboard.writeText(text);
-                                              showTemporaryStatus("Coordenadas da trilha copiadas!");
+                                              void copyWithStatus(text, "Coordenadas da trilha copiadas!");
                                             }}
                                             className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-military-800/30 hover:bg-military-800 border border-military-750 hover:border-military-650 transition-all text-military-300 hover:text-white cursor-pointer"
                                             title="Copiar Coordenadas"
@@ -7908,8 +8043,7 @@ export default function PresidentMaps({ onBack }: PresidentMapsProps) {
                 const sa = entry.item;
                 text = `${sa.name} | Tamanho: ${sa.area.toFixed(2)} ha | Vértices: ${sa.points.map((p, idx) => `V${idx + 1}: [${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}]`).join(' -> ')}`;
               }
-              navigator.clipboard.writeText(text);
-              showTemporaryStatus(`Informações de "${entry.name}" copiadas!`);
+              void copyWithStatus(text, `Informações de "${entry.name}" copiadas!`);
             };
 
             const deleteSavedItem = (entry: SavedItemEntry) => {

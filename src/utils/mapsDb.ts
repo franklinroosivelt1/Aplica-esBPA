@@ -44,9 +44,20 @@ export function initDB(): Promise<IDBDatabase> {
     };
     request.onsuccess = () => {
       cachedDbConnection = request.result;
+      // Safari pode fechar a conexão ao suspender a página e outra aba
+      // pode pedir versão nova: esquecer a conexão morta para a próxima
+      // operação reabrir, em vez de falhar para sempre em silêncio.
+      cachedDbConnection.onclose = () => { cachedDbConnection = null; };
+      cachedDbConnection.onversionchange = () => {
+        cachedDbConnection?.close();
+        cachedDbConnection = null;
+      };
       resolve(request.result);
     };
     request.onerror = () => reject(request.error);
+    request.onblocked = () => reject(
+      new Error('Banco de mapas bloqueado por outra aba/versão do aplicativo.'),
+    );
   });
 }
 
@@ -144,36 +155,49 @@ export function dbTrimTileCache(
   return initDB().then(db => {
     return new Promise((resolve) => {
       try {
+        // Cursor registro a registro guardando só metadados: getAll()
+        // carregaria todos os tiles (até ~300 MB) na memória de uma
+        // vez ao abrir os Mapas — no Safari isso pode derrubar a página.
+        const metadata: Array<{ url: string; lastAccessAt: number; sizeBytes: number }> = [];
+        let totalBytes = 0;
         const readTx = db.transaction('tiles_cache', 'readonly');
-        const req = readTx.objectStore('tiles_cache').getAll();
-        req.onsuccess = () => {
-          const records = (req.result || []) as TileRecord[];
-          let totalBytes = records.reduce(
-            (sum, r) => sum + (r.sizeBytes ?? tileSizeBytes(r.dataUrl)),
-            0,
-          );
-          if (records.length <= maxEntries && totalBytes <= maxBytes) {
-            resolve({ removed: 0, kept: records.length });
+        const cursorRequest = readTx.objectStore('tiles_cache').openCursor();
+        cursorRequest.onsuccess = () => {
+          const cursor = cursorRequest.result;
+          if (cursor) {
+            const record = cursor.value as TileRecord;
+            const sizeBytes = record.sizeBytes ?? tileSizeBytes(record.dataUrl);
+            metadata.push({
+              url: record.url,
+              lastAccessAt: record.lastAccessAt ?? record.createdAt ?? 0,
+              sizeBytes,
+            });
+            totalBytes += sizeBytes;
+            cursor.continue();
             return;
           }
-          const oldestFirst = [...records].sort(
-            (a, b) => (a.lastAccessAt ?? a.createdAt ?? 0) - (b.lastAccessAt ?? b.createdAt ?? 0),
+          if (metadata.length <= maxEntries && totalBytes <= maxBytes) {
+            resolve({ removed: 0, kept: metadata.length });
+            return;
+          }
+          const oldestFirst = [...metadata].sort(
+            (a, b) => a.lastAccessAt - b.lastAccessAt,
           );
-          let remaining = records.length;
+          let remaining = metadata.length;
           const toDelete: string[] = [];
           for (const record of oldestFirst) {
             if (remaining <= maxEntries && totalBytes <= maxBytes) break;
             toDelete.push(record.url);
             remaining--;
-            totalBytes -= record.sizeBytes ?? tileSizeBytes(record.dataUrl);
+            totalBytes -= record.sizeBytes;
           }
           const writeTx = db.transaction('tiles_cache', 'readwrite');
           const store = writeTx.objectStore('tiles_cache');
           for (const url of toDelete) store.delete(url);
           writeTx.oncomplete = () => resolve({ removed: toDelete.length, kept: remaining });
-          writeTx.onerror = () => resolve({ removed: 0, kept: records.length });
+          writeTx.onerror = () => resolve({ removed: 0, kept: metadata.length });
         };
-        req.onerror = () => resolve({ removed: 0, kept: 0 });
+        cursorRequest.onerror = () => resolve({ removed: 0, kept: 0 });
       } catch (e) {
         resolve({ removed: 0, kept: 0 });
       }

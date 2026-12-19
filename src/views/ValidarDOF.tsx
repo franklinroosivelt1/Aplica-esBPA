@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { copyTextToClipboard, openExternalUrl } from '../utils/iosCompat';
+import { isNativeApp } from '../utils/native';
 import {
   ChevronLeft,
   ExternalLink,
@@ -29,16 +31,17 @@ export default function ValidarDOF({ onBack, offlineMode }: ValidarDOFProps) {
       return;
     }
     setActionError(null);
-    window.open(IBAMA_DOF_URL, '_blank', 'noopener,noreferrer');
+    openExternalUrl(IBAMA_DOF_URL, { native: isNativeApp() });
   };
 
   const handleCopyUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(IBAMA_DOF_URL);
-      setCopied(true);
+    const copiedOk = await copyTextToClipboard(IBAMA_DOF_URL);
+    setCopied(copiedOk);
+    if (copiedOk) {
+      setActionError(null);
       setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setCopied(false);
+    } else {
+      setActionError('Não foi possível copiar o endereço automaticamente. Toque e segure no endereço acima para copiar manualmente.');
     }
   };
 

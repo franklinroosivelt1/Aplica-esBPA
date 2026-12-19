@@ -34,6 +34,7 @@ import { captureSaveOutcome, photoFilename, type PublicGalleryStatus } from '../
 import {
   getCameraStream, cameraErrorMessage, shareOrDownloadFile, dataUrlToBlob,
   fileDeliveryMessage, canShareFile, safeLocalStorageSet, geolocationErrorMessage,
+  isIOS, openExternalUrl,
 } from '../utils/iosCompat';
 import {
   CameraSettings,
@@ -918,40 +919,62 @@ export default function CamStamp({ onBack }: CamStampProps) {
     }
   };
 
-  const copyImageToClipboard = async (url: string) => {
-    try {
-      const response = await fetch(url);
-      const blob = await response.blob();
-      
+  const copyImageToClipboard = async (url: string): Promise<boolean> => {
+    // ClipboardItem com Promise<Blob> criado já no toque: no Safari,
+    // esperar carregar/converter a imagem antes de chamar clipboard.write
+    // perde o gesto do usuário e a cópia é recusada em silêncio.
+    if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+      showToast('Cópia automática indisponível aqui. Use Compartilhar ou Baixar Foto.', 4500);
+      return false;
+    }
+    const pngPromise = (async (): Promise<Blob> => {
       const img = new Image();
       img.src = url;
-      await new Promise((resolve) => { img.onload = resolve; });
-      
+      await img.decode();
       const canvas = document.createElement('canvas');
-      canvas.width = img.width;
-      canvas.height = img.height;
+      canvas.width = img.naturalWidth || img.width;
+      canvas.height = img.naturalHeight || img.height;
       const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Could not get 2D context');
-      
+      if (!ctx) throw new Error('Canvas indisponível');
       ctx.drawImage(img, 0, 0);
-      canvas.toBlob(async (pngBlob) => {
-        if (!pngBlob) {
-          setToastMsg('Erro ao processar imagem para cópia.');
-          return;
-        }
-        try {
-          await navigator.clipboard.write([
-            new ClipboardItem({ 'image/png': pngBlob })
-          ]);
-          setToastMsg('Copiado! Basta colar no WhatsApp ou outro app.');
-        } catch (clipErr) {
-          console.error(clipErr);
-          setToastMsg('Erro ao copiar automaticamente. Use Abrir em Nova Guia ou Baixar.');
-        }
-      }, 'image/png');
+      return new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (blob) => (blob ? resolve(blob) : reject(new Error('PNG vazio'))),
+          'image/png',
+        );
+      });
+    })();
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({ 'image/png': pngPromise }),
+      ]);
+      showToast('Copiado! Basta colar no WhatsApp ou outro app.', 3500);
+      return true;
+    } catch (clipErr) {
+      console.error(clipErr);
+      showToast('Não foi possível copiar automaticamente. Use Compartilhar ou Baixar Foto.', 4500);
+      return false;
+    }
+  };
+
+  // Abrir a foto em nova guia/folha sem sair do aplicativo: blob em
+  // link target=_blank (window.open + document.write navegava a tela
+  // do PWA para fora e perdia o módulo aberto).
+  const handleOpenPhotoInNewTab = (photoUrl: string) => {
+    try {
+      const blob = photoUrl.startsWith('data:')
+        ? dataUrlToBlob(photoUrl)
+        : null;
+      if (!blob) {
+        openExternalUrl(photoUrl, { native: isNativeApp() });
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      openExternalUrl(url, { native: isNativeApp() });
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
     } catch (err) {
-      console.error(err);
-      setToastMsg('Erro ao copiar imagem.');
+      console.error('Falha ao abrir foto em nova guia:', err);
+      showToast('Não foi possível abrir a foto. Use Compartilhar ou Baixar Foto.', 4500);
     }
   };
 
@@ -1096,7 +1119,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
         {hasPermission === false && (
           <div className="absolute inset-0 z-[50] flex flex-col items-center justify-center p-8 text-center bg-military-900">
             <ShieldAlert className="w-12 h-12 text-red-500 mb-4" />
-            <h3 className="text-xl font-bold mb-2 text-white">Câmera indisponível</h3>
+            <h3 className="text-xl font-bold mb-2 text-military-100">Câmera indisponível</h3>
             <p className="text-sm text-military-400 max-w-sm">
               {cameraError ?? 'Não foi possível abrir a câmera neste aparelho.'}
             </p>
@@ -1187,7 +1210,7 @@ export default function CamStamp({ onBack }: CamStampProps) {
 
       {/* Título em pílula clara (Estilo 5) */}
       <div className="absolute top-[calc(1.5rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 pointer-events-none z-[60]">
-        <span className="px-4 py-1.5 rounded-full bg-white/85 backdrop-blur-md border border-white/60 shadow-lg text-[11px] font-black uppercase tracking-widest text-[#123c4d]">
+        <span className="px-4 py-1.5 rounded-full bg-white/85 backdrop-blur-md border border-white/60 shadow-lg text-[11px] font-black uppercase tracking-widest text-[#123c4d] whitespace-nowrap">
           Foto Georreferenciada
         </span>
       </div>
@@ -1250,6 +1273,13 @@ export default function CamStamp({ onBack }: CamStampProps) {
               <X className="w-6 h-6" />
             </button>
           </header>
+
+          {isIOS() && !isNativeApp() && gallery.length > 0 && (
+            <p className="px-4 pt-3 text-[11px] font-semibold leading-snug text-military-400">
+              No iPhone a foto fica salva nesta galeria do aplicativo. Para guardá-la
+              também em Fotos, abra a foto e toque em Baixar Foto e depois em Salvar Imagem.
+            </p>
+          )}
 
           <div className="flex-1 overflow-y-auto p-4 content-start">
             {gallery.length === 0 ? (
@@ -1491,9 +1521,11 @@ export default function CamStamp({ onBack }: CamStampProps) {
                   onClick={async () => {
                     await copyImageToClipboard(sharingPhotoUrl);
                     if (app.url) {
+                      // Esquema do outro aplicativo pelo caminho da
+                      // plataforma (APK: sistema; web: link direto).
                       setTimeout(() => {
-                        window.open(app.url, '_blank');
-                      }, 1000);
+                        openExternalUrl(app.url, { native: isNativeApp() });
+                      }, 600);
                     }
                   }}
                   className="flex flex-col items-center gap-1.5 group active:scale-95 transition-transform"
@@ -1527,24 +1559,13 @@ export default function CamStamp({ onBack }: CamStampProps) {
 
               {/* New Tab button */}
               <button
-                onClick={() => {
-                  const newWindow = window.open();
-                  if (newWindow) {
-                    newWindow.document.write(`<img src="${sharingPhotoUrl}" style="max-width:100%; height:auto; display:block; margin:20px auto; border-radius:12px; box-shadow:0 10px 25px rgba(0,0,0,0.5);" />`);
-                    newWindow.document.title = "Foto Georreferenciada";
-                    newWindow.document.body.style.backgroundColor = "#000000";
-                    newWindow.document.body.style.margin = "0";
-                    newWindow.document.body.style.padding = "10px";
-                  } else {
-                    setToastMsg("Bloqueador de popups ativo. Permita popups para abrir a imagem.");
-                  }
-                }}
+                onClick={() => handleOpenPhotoInNewTab(sharingPhotoUrl)}
                 className="w-full flex items-center gap-3 px-4 py-3 bg-military-900 hover:bg-military-850 text-military-100 rounded-2xl border border-military-750 text-sm font-bold active:scale-[0.98] transition-all"
               >
                 <ExternalLink size={16} className="text-teal-400" />
                 <div className="text-left min-w-0 flex-1">
                   <p className="text-xs font-black">Abrir em Nova Guia</p>
-                  <p className="text-[10px] text-military-400 font-normal">Ativa o menu de compartilhamento nativo do sistema</p>
+                  <p className="text-[10px] text-military-400 font-normal">Abre a foto por cima do aplicativo; no iPhone, segure na imagem para Salvar em Fotos</p>
                 </div>
               </button>
 

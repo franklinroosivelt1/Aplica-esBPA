@@ -2,15 +2,54 @@ import React, { useState } from 'react';
 import { Download, Smartphone, X, Check, Share, MoreVertical, ShieldCheck } from 'lucide-react';
 import { usePWAInstall } from '../utils/usePWAInstall';
 
+const IOS_STORAGE_NOTE_KEY = 'bpa_ios_storage_note_seen';
+
 export const PWAInstallButton: React.FC = () => {
-  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const { isInstallable, isInstalled, isStandalone, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [showAndroidGuide, setShowAndroidGuide] = useState(false);
   const [installing, setInstalling] = useState(false);
+  const [storageNoteSeen, setStorageNoteSeen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(IOS_STORAGE_NOTE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
 
-  // If already running in standalone PWA or native APK, hide the install prompt
+  // Já instalado (ícone da Tela de Início ou APK): sem convite de
+  // instalação. No iPhone fica só, uma única vez, o aviso honesto do
+  // limite do Safari: ele pode limpar dados de sites pouco usados, por
+  // isso o uso pelo ícone e a exportação do importante importam. Se o
+  // Safari limpar o armazenamento, o aviso volta junto com o resto.
   if (isInstalled) {
-    return null;
+    if (!isIOS || !isStandalone || storageNoteSeen) return null;
+    return (
+      <div
+        id="ios-storage-note"
+        className="w-full bg-amber-50 border border-amber-300 rounded-2xl p-3.5 shadow-sm mt-2 mb-2 text-amber-950"
+      >
+        <p className="text-[11px] font-semibold leading-snug">
+          No iPhone, abra sempre pelo ícone da Tela de Início e use o aplicativo com
+          regularidade: o Safari pode limpar os dados de sites pouco usados.
+          Compartilhe/exporte os registros importantes para guardá-los fora do aplicativo.
+        </p>
+        <button
+          type="button"
+          onClick={() => {
+            try {
+              localStorage.setItem(IOS_STORAGE_NOTE_KEY, 'true');
+            } catch {
+              // Sem gravar, o aviso só reaparece na próxima abertura.
+            }
+            setStorageNoteSeen(true);
+          }}
+          className="mt-2 px-3 py-1.5 bg-amber-600 text-white rounded-lg text-[11px] font-black uppercase tracking-wider cursor-pointer"
+        >
+          Entendi
+        </button>
+      </div>
+    );
   }
 
   const handleInstallClick = async () => {
@@ -129,6 +168,12 @@ export const PWAInstallButton: React.FC = () => {
                   </p>
                 </div>
               </div>
+
+              <p className="text-[11px] leading-snug text-military-400 pb-4">
+                Depois de instalado, abra sempre pelo ícone e use com regularidade:
+                o Safari pode limpar os dados de sites pouco usados. Compartilhe/exporte
+                os registros importantes para guardá-los fora do aplicativo.
+              </p>
 
               <button
                 onClick={() => setShowIOSGuide(false)}

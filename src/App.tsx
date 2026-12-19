@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   ChevronLeft
@@ -45,10 +45,26 @@ function LoadingView({ message = "Carregando módulo..." }: { message?: string }
 
 export type View = 'home' | 'camstamp' | 'cubagem' | 'mandados' | 'fotopdf' | 'mapas' | 'validardof' | 'blocodenotas';
 
+const VIEW_IDS: View[] = ['home', 'camstamp', 'cubagem', 'mandados', 'fotopdf', 'mapas', 'validardof', 'blocodenotas'];
+
+function viewFromHistoryState(): View | null {
+  try {
+    const state = window.history.state as { bpaView?: string } | null;
+    return state?.bpaView && (VIEW_IDS as string[]).includes(state.bpaView)
+      ? (state.bpaView as View)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   // Estado 'offline-mode' que desabilita componentes dependentes de rede antes mesmo de renderizar a interface
   const [offlineMode, setOfflineMode] = useState<boolean>(isInitialOfflineMode);
-  const [currentView, setCurrentView] = useState<View>('home');
+  // Na web/PWA, recarregar a página dentro de um módulo volta para ele
+  // (o estado do histórico guarda a tela; os dados já são persistidos).
+  const [currentView, setCurrentView] = useState<View>(() =>
+    isNativeApp() ? 'home' : (viewFromHistoryState() ?? 'home'));
   const [storageError, setStorageError] = useState<string | null>(null);
 
   // Armazenamento cheio/indisponível ao salvar (ex.: quota do Safari):
@@ -94,6 +110,52 @@ export default function App() {
     };
   }, [offlineMode]);
 
+  // Navegação com histórico na web/PWA: igual ao botão voltar do APK,
+  // o voltar do navegador/Safari (e o gesto de voltar) sai do módulo
+  // para a tela inicial em vez de sair do aplicativo. No APK quem
+  // manda é o botão voltar do Android (efeito abaixo), sem histórico.
+  const currentViewRef = useRef(currentView);
+  currentViewRef.current = currentView;
+  const navigate = useCallback((view: View) => {
+    if (currentViewRef.current === view) return;
+    currentViewRef.current = view;
+    if (!isNativeApp()) {
+      try {
+        window.history.pushState({ bpaView: view }, '', window.location.href);
+      } catch {
+        // Histórico indisponível: a navegação na tela continua valendo.
+      }
+    }
+    setCurrentView(view);
+  }, []);
+
+  const goHome = useCallback(() => {
+    if (!isNativeApp() && viewFromHistoryState() !== null
+      && viewFromHistoryState() !== 'home') {
+      window.history.back(); // o popstate abaixo troca para a tela inicial
+      return;
+    }
+    setCurrentView('home');
+  }, []);
+
+  useEffect(() => {
+    if (isNativeApp()) return;
+    if (viewFromHistoryState() === null) {
+      try {
+        window.history.replaceState({ bpaView: currentView }, '', window.location.href);
+      } catch {
+        // Sem histórico, o aplicativo continua utilizável pelos botões.
+      }
+    }
+    const onPopState = () => {
+      setCurrentView(viewFromHistoryState() ?? 'home');
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+    // Só na abertura: currentView inicial é a tela restaurada/inicial.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Botão voltar do Android (APK): volta para a tela inicial do app em vez
   // de fechar de repente; na tela inicial, sai do aplicativo.
   useEffect(() => {
@@ -116,23 +178,23 @@ export default function App() {
   const renderView = () => {
     switch (currentView) {
       case 'home':
-        return <Home onNavigate={setCurrentView} offlineMode={offlineMode} />;
+        return <Home onNavigate={navigate} offlineMode={offlineMode} />;
       case 'camstamp':
-        return <CamStamp onBack={() => setCurrentView('home')} />;
+        return <CamStamp onBack={goHome} />;
       case 'cubagem':
-        return <CubagemBPA onBack={() => setCurrentView('home')} />;
+        return <CubagemBPA onBack={goHome} />;
       case 'mandados':
-        return <BuscarMandados onBack={() => setCurrentView('home')} />;
+        return <BuscarMandados onBack={goHome} />;
       case 'blocodenotas':
-        return <BlocoDeNotas onBack={() => setCurrentView('home')} />;
+        return <BlocoDeNotas onBack={goHome} />;
       case 'fotopdf':
-        return <FotoPDF onBack={() => setCurrentView('home')} />;
+        return <FotoPDF onBack={goHome} />;
       case 'mapas':
-        return <PresidentMaps onBack={() => setCurrentView('home')} />;
+        return <PresidentMaps onBack={goHome} />;
       case 'validardof':
-        return <ValidarDOF onBack={() => setCurrentView('home')} offlineMode={offlineMode} />;
+        return <ValidarDOF onBack={goHome} offlineMode={offlineMode} />;
       default:
-        return <Home onNavigate={setCurrentView} offlineMode={offlineMode} />;
+        return <Home onNavigate={navigate} offlineMode={offlineMode} />;
     }
   };
 
@@ -144,7 +206,7 @@ export default function App() {
       {currentView !== 'home' && currentView !== 'camstamp' && currentView !== 'mapas' && currentView !== 'fotopdf' && currentView !== 'cubagem' && currentView !== 'validardof' && currentView !== 'mandados' && currentView !== 'blocodenotas' && (
         <header className="sticky top-0 z-50 bg-military-800/80 backdrop-blur-md border-b border-military-700 px-4 pb-3 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] flex items-center justify-between">
           <button 
-            onClick={() => setCurrentView('home')}
+            onClick={goHome}
             className="p-2 hover:bg-military-700 rounded-lg transition-colors flex items-center gap-2 group"
           >
             <ChevronLeft className="w-5 h-5 group-hover:-translate-x-1 transition-transform" />

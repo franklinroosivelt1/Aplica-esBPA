@@ -50,6 +50,29 @@ body,
   min-height: 100dvh;
 }
 
+/* Sem puxar-para-recarregar nem encadeamento de rolagem para a página:
+   igual ao APK, onde a tela do módulo não recarrega com o gesto. */
+html,
+body {
+  overscroll-behavior-y: none;
+}
+
+/* Paisagem no iPhone: conteúdo fora das áreas do notch/indicador.
+   Telas fixas em tela cheia (câmera, mapa) tratam as próprias bordas. */
+#root {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+/* Segurar o dedo num botão não abre o menu de copiar/colar do iOS
+   (atrapalhava segurar-e-arrastar marcador e capturar foto). */
+button,
+a {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 /* Safari antigo sem dvh: volta para vh/fill-available em vez de quebrar. */
 @supports not (height: 100dvh) {
   .h-dvh { height: 100vh; height: -webkit-fill-available; }

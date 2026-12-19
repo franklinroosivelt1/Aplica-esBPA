@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { isIOSDevice, isStandaloneDisplay } from './iosCompat';
+import { isNativeApp } from './native';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -10,13 +11,18 @@ export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
   const [isIOS, setIsIOS] = useState(false);
+  const [isStandalone, setIsStandalone] = useState(false);
 
   useEffect(() => {
-    // Detect standalone mode (already installed as PWA or native APK)
-    const isStandalone =
+    // Dentro do APK já é o aplicativo instalado: nunca oferecer
+    // "Instalar Aplicativo" (a WebView não é standalone, então sem
+    // esta checagem o banner aparecia na tela inicial do APK).
+    // Na web, standalone = aberto pelo ícone da Tela de Início.
+    const standalone =
       isStandaloneDisplay() ||
       document.referrer.includes('android-app://');
-    setIsInstalled(isStandalone);
+    setIsStandalone(standalone && !isNativeApp());
+    setIsInstalled(isNativeApp() || standalone);
 
     // Detect iOS devices (inclui iPadOS que se anuncia como Macintosh)
     setIsIOS(isIOSDevice());
@@ -53,8 +59,9 @@ export function usePWAInstall() {
   };
 
   return {
-    isInstallable: !!deferredPrompt,
+    isInstallable: !!deferredPrompt && !isNativeApp(),
     isInstalled,
+    isStandalone,
     isIOS,
     install,
   };

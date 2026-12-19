@@ -27,7 +27,7 @@ import {
   type BlocoNota,
 } from '../utils/blocoNotas';
 import { isNativeApp } from '../utils/native';
-import { shareOrDownloadFile, fileDeliveryMessage, storageErrorMessage } from '../utils/iosCompat';
+import { shareOrDownloadFile, fileDeliveryMessage, storageErrorMessage, copyTextToClipboard } from '../utils/iosCompat';
 
 export type { BlocoNota };
 
@@ -66,6 +66,25 @@ export default function BlocoDeNotas({ onBack }: BlocoDeNotasProps) {
   const [contentInput, setContentInput] = useState('');
 
   const [searchQuery, setSearchQuery] = useState('');
+  // Altura visível com o teclado aberto: no iPhone o teclado cobre a
+  // parte de baixo sem encolher o layout (dvh não muda), escondendo
+  // Salvar/Sair. O editor acompanha o visualViewport.
+  const [editorViewportHeight, setEditorViewportHeight] = useState<number | null>(null);
+  useEffect(() => {
+    if (!isEditing || typeof window === 'undefined' || !window.visualViewport) {
+      setEditorViewportHeight(null);
+      return;
+    }
+    const viewport = window.visualViewport;
+    const update = () => setEditorViewportHeight(viewport.height);
+    update();
+    viewport.addEventListener('resize', update);
+    viewport.addEventListener('scroll', update);
+    return () => {
+      viewport.removeEventListener('resize', update);
+      viewport.removeEventListener('scroll', update);
+    };
+  }, [isEditing]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [noteToDelete, setNoteToDelete] = useState<BlocoNota | null>(null);
@@ -220,15 +239,15 @@ export default function BlocoDeNotas({ onBack }: BlocoDeNotasProps) {
   };
 
   // Copiar conteúdo da nota
-  const handleCopyNote = (note: BlocoNota) => {
+  const handleCopyNote = async (note: BlocoNota) => {
     const formatted = formatBlocoNotaText(note);
-    navigator.clipboard.writeText(formatted).then(() => {
+    if (await copyTextToClipboard(formatted)) {
       setCopiedId(note.id);
       showToast('Anotação copiada para a área de transferência!');
       setTimeout(() => setCopiedId(null), 2000);
-    }).catch(() => {
-      showToast('Não foi possível copiar o texto.');
-    });
+    } else {
+      showToast('Não foi possível copiar o texto automaticamente.');
+    }
   };
 
   // Compartilhar nota
@@ -240,11 +259,14 @@ export default function BlocoDeNotas({ onBack }: BlocoDeNotasProps) {
           title: note.title || 'Bloco de Notas',
           text: formatted
         });
-      } catch {
-        // Cancelado ou não suportado
+      } catch (err) {
+        // Cancelado pelo usuário não vira cópia; falha real cai para copiar.
+        if ((err as { name?: string })?.name !== 'AbortError') {
+          void handleCopyNote(note);
+        }
       }
     } else {
-      handleCopyNote(note);
+      void handleCopyNote(note);
     }
   };
 
@@ -506,13 +528,16 @@ export default function BlocoDeNotas({ onBack }: BlocoDeNotasProps) {
       {/* MODAL / TELA DE CRIAÇÃO E EDIÇÃO */}
       <AnimatePresence>
         {isEditing && (
-          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div
+            className="fixed inset-x-0 top-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+            style={editorViewportHeight ? { height: editorViewportHeight } : { bottom: 0 }}
+          >
             <motion.div
               initial={{ opacity: 0, y: 100 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 100 }}
               transition={{ duration: 0.2 }}
-              className="bg-white border border-military-700 w-full max-w-lg rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl flex flex-col max-h-[92dvh] overflow-hidden text-black"
+              className="bg-white border border-military-700 w-full max-w-lg rounded-t-3xl sm:rounded-3xl px-5 pt-5 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] shadow-2xl flex flex-col max-h-full overflow-hidden text-black"
               id="editor-modal"
             >
               {/* Topo do editor */}

@@ -1,4 +1,5 @@
 import { SicarProperty, SicarLayerInfo } from './sicarEngine';
+import { safeLocalStorageSet } from './iosCompat';
 
 export interface SicarLayer {
   id: string;
@@ -178,7 +179,9 @@ export function saveCustomOwner(carCode: string, ownerName: string): void {
     if (!carCode || !ownerName) return;
     const current = getCustomOwners();
     current[carCode.trim()] = ownerName.trim();
-    localStorage.setItem(CUSTOM_OWNERS_KEY, JSON.stringify(current));
+    // safeLocalStorageSet avisa na tela (banner) se não couber, em vez
+    // de o titular sumir em silêncio ao reabrir.
+    safeLocalStorageSet(CUSTOM_OWNERS_KEY, JSON.stringify(current));
   } catch (err) {
     console.warn("Erro ao salvar titular customizado:", err);
   }
@@ -202,7 +205,9 @@ export function importCustomOwnersCsv(csvText: string): number {
         }
       }
     }
-    localStorage.setItem(CUSTOM_OWNERS_KEY, JSON.stringify(current));
+    if (!safeLocalStorageSet(CUSTOM_OWNERS_KEY, JSON.stringify(current))) {
+      return 0;
+    }
     return count;
   } catch (err) {
     console.warn("Erro ao importar CSV de proprietários:", err);

@@ -24,7 +24,7 @@ import {
 import { isNativeApp } from '../utils/native';
 import {
   shareOrDownloadFile, fileDeliveryMessage, fileAcceptFor, PDF_FILE_ACCEPT,
-  isIOS, storageErrorMessage,
+  isIOS, storageErrorMessage, openExternalUrl,
 } from '../utils/iosCompat';
 
 interface Mandado {
@@ -668,6 +668,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
     setParseProgress("Preparando motor PDF.js decodificador...");
     
     let totalExtracted = 0;
+    let skippedDuplicates = 0;
     const newAttachedFiles = [...attachedFiles];
     let pdfjsLib;
     try {
@@ -683,6 +684,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       if (newAttachedFiles.some(f => f.name === file.name)) {
+        skippedDuplicates++;
         continue;
       }
       
@@ -971,7 +973,10 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
 
     setIsParsingPdf(false);
     if (savedFiles && savedMandados) {
-      showToast(`Concluído! ${files.length} arquivo(s) carregados com ${totalExtracted} mandados encontrados.`);
+      showToast(skippedDuplicates > 0 && skippedDuplicates === files.length
+        ? 'Este PDF já estava importado; nada foi duplicado. Exclua o arquivo da lista para importar de novo.'
+        : `Concluído! ${files.length - skippedDuplicates} arquivo(s) carregados com ${totalExtracted} mandados encontrados.`
+          + (skippedDuplicates > 0 ? ` ${skippedDuplicates} já importado(s) ignorado(s).` : ''));
     }
   };
 
@@ -1000,9 +1005,23 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
-    if (files && files.length > 0) {
-      handleMultipleCustomPdfUploads(files);
+    // Limpar o seletor já: reimportar o mesmo PDF (ex.: após excluir)
+    // precisa disparar a importação outra vez.
+    e.target.value = '';
+    if (!files || files.length === 0) return;
+    // No iPhone o seletor é amplo (accept acinzentaria arquivos), então
+    // a validação do formato fica aqui, com aviso claro.
+    const all = Array.from(files) as File[];
+    const pdfs = all.filter(file =>
+      file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'));
+    if (pdfs.length === 0) {
+      showToast('Arquivo não aceito: selecione um PDF de mandados (.pdf).');
+      return;
     }
+    if (pdfs.length < all.length) {
+      showToast('Alguns arquivos não eram PDF e foram ignorados.');
+    }
+    handleMultipleCustomPdfUploads(pdfs);
   };
 
   const handleDeleteAttachedFile = async (fileId: string) => {
@@ -1396,7 +1415,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
       showToast('Não foi possível abrir o Portal BNMP agora. Verifique a conexão e tente novamente; a busca nos PDFs já importados continua disponível.');
       return;
     }
-    window.open('https://portalbnmp.cnj.jus.br/#/pesquisa-peca', '_blank', 'noopener,noreferrer');
+    openExternalUrl('https://portalbnmp.cnj.jus.br/#/pesquisa-peca', { native: isNativeApp() });
   };
 
   return (
@@ -1408,7 +1427,7 @@ export default function BuscarMandados({ onBack }: BuscarMandadosProps) {
             initial={{ opacity: 0, y: -50, scale: 0.9 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, scale: 0.9 }}
-            className="fixed top-5 left-1/2 -translate-x-1/2 z-[999] max-w-[92vw] bg-emerald-600 border border-emerald-500 text-white px-5 py-2.5 rounded-2xl shadow-lg flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-center font-mono"
+            className="fixed top-[calc(1.25rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 z-[999] max-w-[92vw] bg-emerald-600 border border-emerald-500 text-white px-5 py-2.5 rounded-2xl shadow-lg flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-center font-mono"
           >
             <UserCheck className="w-4 h-4 text-white animate-pulse" />
             <span>{toastMsg}</span>

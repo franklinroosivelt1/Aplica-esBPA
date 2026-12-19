@@ -254,7 +254,8 @@ export default function CubagemBPA({ onBack }: CubagemBPAProps) {
     try {
       // iPhone: folha de compartilhar (Salvar em Arquivos); Android/APK: download.
       const outcome = await shareOrDownloadFile(
-        new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+        // BOM UTF-8: acentos (Espécie, Não) abrem certos no Excel/Numbers.
+        new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' }),
         filename,
         { title: filename, native: isNativeApp() },
       );

@@ -231,14 +231,17 @@ const resizeImageFile = (
         canvas.width = width;
         canvas.height = height;
         const ctx = canvas.getContext('2d');
-        if (!ctx) return resolve(src);
+        if (!ctx) return reject(new Error('Não foi possível processar a imagem neste aparelho.'));
         // Fundo branco: PNG com transparência não vira preto no JPEG.
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
         resolve(canvas.toDataURL('image/jpeg', quality));
       };
-      img.onerror = () => resolve(src);
+      // Formato que o navegador não decodifica (ex.: arquivo HEIC vindo
+      // de Arquivos num aparelho sem suporte) não entra disfarçado de
+      // JPEG no PDF: a importação avisa e as demais fotos continuam.
+      img.onerror = () => reject(new Error(`Formato de imagem não suportado: ${file.name}`));
       img.src = src;
     };
     reader.onerror = reject;
@@ -495,51 +498,102 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
     if (!files || files.length === 0) return;
 
     const fileList = Array.from(files) as File[];
+    // Limpar o seletor já: escolher o mesmo arquivo de novo (ex.: após
+    // excluir a folha) precisa disparar a importação outra vez.
+    e.target.value = '';
     const readPromises = fileList.map((file: File) => resizeImageFile(file));
 
-    Promise.all(readPromises)
-      .then(base64Images => {
-        appendPhotosToSheets(base64Images, targetSheetId);
-        if (fileInputRef.current) fileInputRef.current.value = '';
-        if (slotFileInputRef.current) slotFileInputRef.current.value = '';
+    // Uma foto ruim não derruba as outras: importa as boas e avisa as
+    // que falharam, em vez de falhar em silêncio.
+    Promise.allSettled(readPromises)
+      .then(results => {
+        const base64Images = results
+          .filter((r): r is PromiseFulfilledResult<string> => r.status === 'fulfilled')
+          .map(r => r.value);
+        const failedCount = results.length - base64Images.length;
+        if (base64Images.length > 0) {
+          appendPhotosToSheets(base64Images, targetSheetId);
+        }
+        if (failedCount > 0) {
+          draftErrorIsSaveRef.current = false;
+          setDraftError(
+            `${failedCount} ${failedCount === 1 ? 'foto não pôde ser importada' : 'fotos não puderam ser importadas'} `
+            + '(formato não suportado neste aparelho). '
+            + (base64Images.length > 0
+              ? 'As demais foram adicionadas ao documento.'
+              : 'Nenhuma foto foi adicionada; tente JPEG ou PNG da galeria.'),
+          );
+        }
         slotTargetSheetRef.current = null;
       })
       .catch(err => {
         console.error('Erro ao importar imagens da galeria:', err);
+        draftErrorIsSaveRef.current = false;
+        setDraftError('Não foi possível importar as fotos selecionadas. Tente de novo.');
+        slotTargetSheetRef.current = null;
       });
   };
 
-  // Start/Stop Camera
+  // Start/Stop Camera, com recuperação ao voltar ao aplicativo: no
+  // iPhone/Android o stream pode morrer ou congelar em segundo plano;
+  // ao retornar, se a track não estiver viva ou o vídeo estiver
+  // pausado, reacende a câmera em vez de capturar quadro congelado.
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  const [cameraRestartNonce, setCameraRestartNonce] = useState(0);
   useEffect(() => {
+    if (mode !== 'camera') return;
+    let cancelled = false;
     let activeStream: MediaStream | null = null;
-    if (mode === 'camera') {
-      async function startCamera() {
-        try {
-          const stream = await getCameraStream(1920, 1080);
-          activeStream = stream;
-          if (videoRef.current) {
-            videoRef.current.srcObject = stream;
-            videoRef.current.play().catch(err => console.error('Video play error:', err));
-          }
-          setHasPermission(true);
-          setCameraError(null);
-        } catch (err) {
-          console.error(err);
-          setCameraError(cameraErrorMessage(err));
-          setHasPermission(false);
+    async function startCamera() {
+      try {
+        const stream = await getCameraStream(1920, 1080);
+        if (cancelled) {
+          stream.getTracks().forEach(track => track.stop());
+          return;
         }
+        activeStream = stream;
+        cameraStreamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          videoRef.current.play().catch(err => console.error('Video play error:', err));
+        }
+        setHasPermission(true);
+        setCameraError(null);
+      } catch (err) {
+        if (cancelled) return;
+        console.error(err);
+        setCameraError(cameraErrorMessage(err));
+        setHasPermission(false);
       }
-      startCamera();
-      return () => {
-        if (activeStream) {
-          activeStream.getTracks().forEach(track => track.stop());
-        } else {
-          const stream = videoRef.current?.srcObject as MediaStream;
-          stream?.getTracks().forEach(track => track.stop());
-        }
-      };
     }
-  }, [mode]);
+    void startCamera();
+
+    const onReturn = () => {
+      if (document.visibilityState !== 'visible') return;
+      const stream = cameraStreamRef.current;
+      const track = stream?.getVideoTracks()[0];
+      const video = videoRef.current;
+      if (!track || track.readyState !== 'live' || track.muted) {
+        setCameraRestartNonce(n => n + 1);
+      } else if (video && video.paused) {
+        video.play().catch(() => setCameraRestartNonce(n => n + 1));
+      }
+    };
+    document.addEventListener('visibilitychange', onReturn);
+    window.addEventListener('pageshow', onReturn);
+    window.addEventListener('focus', onReturn);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onReturn);
+      window.removeEventListener('pageshow', onReturn);
+      window.removeEventListener('focus', onReturn);
+      if (activeStream) {
+        activeStream.getTracks().forEach(track => track.stop());
+        if (cameraStreamRef.current === activeStream) cameraStreamRef.current = null;
+      }
+    };
+  }, [mode, cameraRestartNonce]);
 
   const handleTakePhoto = useCallback(() => {
     if (!videoRef.current || !canvasRef.current) return;
@@ -547,9 +601,19 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
     const canvas = canvasRef.current;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    // Sem quadro real e vivo não captura (nada de foto preta/congelada
+    // disfarçada): avisa e reacende a câmera.
+    const track = cameraStreamRef.current?.getVideoTracks()[0];
+    if (!video.videoWidth || !video.videoHeight || video.readyState < 2
+      || (track && (track.readyState !== 'live' || track.muted))) {
+      setCameraError('A câmera ainda não respondeu ou congelou ao voltar ao aplicativo. Aguarde um instante e tente capturar de novo.');
+      setHasPermission(false);
+      setCameraRestartNonce(n => n + 1);
+      return;
+    }
 
-    const width = video.videoWidth || 1280;
-    const height = video.videoHeight || 720;
+    const width = video.videoWidth;
+    const height = video.videoHeight;
     canvas.width = width;
     canvas.height = height;
 
@@ -1020,7 +1084,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
   ) : null;
 
   const cropModalElement = cropTarget ? (
-    <div className="fixed inset-0 z-[140] bg-black/95 flex flex-col p-4 sm:p-6 select-none text-white">
+    <div className="fixed inset-0 z-[140] bg-black/95 flex flex-col px-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] pt-[calc(1rem+env(safe-area-inset-top,0px))] sm:px-6 select-none text-white">
       <div className="flex items-center justify-between mb-3">
         <div className="flex items-center gap-2">
           <Crop className="w-4 h-4 text-sky-400" />
@@ -1245,8 +1309,15 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-20 h-20 border-2 border-emerald-400 rounded-full opacity-40 animate-pulse pointer-events-none" />
 
         {hasPermission === false && (
-          <div className="absolute inset-x-6 top-24 bg-red-950/90 border border-red-500 text-white p-4 rounded-2xl text-center text-xs font-mono">
-            {cameraError || 'Permissão de câmera negada ou indisponível.'} Use Importar Galeria.
+          <div className="absolute inset-x-6 top-[calc(6rem+env(safe-area-inset-top,0px))] bg-red-950/90 border border-red-500 text-white p-4 rounded-2xl text-center text-xs font-mono">
+            <p>{cameraError || 'Permissão de câmera negada ou indisponível.'} Use Importar Galeria.</p>
+            <button
+              type="button"
+              onClick={() => setCameraRestartNonce(n => n + 1)}
+              className="mt-3 px-4 py-2 bg-white text-red-950 rounded-xl font-black uppercase tracking-wider cursor-pointer"
+            >
+              Tentar novamente
+            </button>
           </div>
         )}
 
@@ -1429,7 +1500,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
   }
 
   return (
-    <div className="space-y-6 pb-8">
+    <div className="space-y-6 px-4 pb-[calc(2rem+env(safe-area-inset-bottom,0px))] pt-[calc(0.5rem+env(safe-area-inset-top,0px))]">
       {draftErrorElement}
       {/* Hidden input for adding photo into a specific 2nd slot */}
       <input
@@ -1728,7 +1799,7 @@ export default function FotoPDF({ onBack }: FotoPDFProps) {
 
       {/* Detailed page image preview modal */}
       {selectedPhotoLoc && selectedPhotoUrl && (
-        <div className="fixed inset-0 z-[120] bg-black/95 flex flex-col p-6 text-white">
+        <div className="fixed inset-0 z-[120] bg-black/95 flex flex-col px-6 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pt-[calc(1.5rem+env(safe-area-inset-top,0px))] text-white">
           <div className="flex items-center justify-between mb-4">
             <span className="text-xs font-mono font-bold tracking-widest text-military-650 uppercase">
               Folha {selectedSheetNumber} — Foto {selectedPhotoLoc.photoIdx + 1}
