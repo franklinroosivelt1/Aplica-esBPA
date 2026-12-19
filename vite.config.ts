@@ -9,9 +9,11 @@ export default defineConfig({
     react(),
     tailwindcss(),
     VitePWA({
-      // Atualização confirmada pelo usuário: a nova versão baixa e aguarda;
-// a atual continua funcionando (inclusive offline) até "Atualizar agora".
-      registerType: 'prompt',
+      // Atualização automática: ao abrir/recarregar com internet, a nova
+      // versão baixa, assume sozinha e a página recarrega uma vez nela.
+      // (No modo 'prompt' usuários ficavam presos na versão antiga em
+      // cache, sem tocar no banner.) Dados salvos não são tocados.
+      registerType: 'autoUpdate',
       // Registro manual em src/main.tsx (registerSW), sem script injetado.
       injectRegister: false,
       workbox: {
@@ -27,10 +29,11 @@ export default defineConfig({
         maximumFileSizeToCacheInBytes: 30 * 1024 * 1024, // 30 MB for wasm and large bundles
         navigateFallback: '/index.html',
         cleanupOutdatedCaches: true,
-        // Sem troca silenciosa de versão: o novo service worker só assume
-        // quando o usuário confirma no banner de atualização.
-        clientsClaim: false,
-        skipWaiting: false,
+        // O novo service worker assume imediatamente e limpa os caches
+        // antigos (cleanupOutdatedCaches acima): ninguém fica na versão
+        // antiga. IndexedDB/localStorage (dados do usuário) intactos.
+        clientsClaim: true,
+        skipWaiting: true,
         runtimeCaching: [
           {
             urlPattern: /^https:\/\/.*tile\.openstreetmap\.org\/.*/i,

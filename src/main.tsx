@@ -25,15 +25,18 @@ initNativeBridge();
 // (iPhone) em sites pouco usados. Não apaga nem move nenhum dado salvo.
 if (!isNativeApp()) initPersistentStorage();
 
-// Service worker com atualização confirmada (registerType: 'prompt').
-// Quando uma nova versão baixa, ela aguarda: a versão atual continua
-// funcionando, inclusive offline, até o usuário tocar "Atualizar agora"
-// no banner. A função de atualização fica guardada em pwaState.
+// Service worker com atualização automática (registerType: 'autoUpdate'):
+// ao abrir/recarregar com internet, a nova versão baixa, assume sozinha
+// (skipWaiting + clientsClaim) e a página recarrega uma vez nela — sem
+// banner e sem ficar preso na versão antiga em cache. Offline, a versão
+// já baixada continua funcionando; dados salvos não são tocados.
 const updateSW = isNativeApp() ? async () => undefined : registerSW({
   immediate: true,
   onNeedRefresh() {
-    console.log('[BPA PWA] Nova versão baixada, aguardando confirmação do usuário');
+    // Rede de segurança: se algo ainda pedir confirmação, aplica já.
+    console.log('[BPA PWA] Nova versão baixada, aplicando automaticamente');
     setPwaUpdateAvailable(updateSW);
+    void updateSW(true);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('pwa-update-available'));
     }
@@ -44,6 +47,17 @@ const updateSW = isNativeApp() ? async () => undefined : registerSW({
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('pwa-offline-ready'));
     }
+  },
+  onRegisteredSW(_swUrl, registration) {
+    // iPhone/PWA pode ficar dias sem fechar: procurar atualização ao
+    // voltar para o aplicativo e de hora em hora, para a versão nova
+    // assumir sem depender de fechar e abrir.
+    if (!registration) return;
+    const checkForUpdate = () => { void registration.update().catch(() => undefined); };
+    window.setInterval(checkForUpdate, 60 * 60 * 1000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') checkForUpdate();
+    });
   },
   onRegisterError(error) {
     console.error('[BPA PWA] Falha ao registrar Service Worker:', error);
